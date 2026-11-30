@@ -466,6 +466,13 @@ router.patch("/:expenseId/splits/:splitUserId/acknowledge", async (req, res) => 
     const updated = await Expense.findById(expenseId)
       .populate("paidBy", "name email")
       .populate("splits.user", "name email upiId");
+    try {
+      // Acknowledgment changes the payer's upfront-contribution bonus and must
+      // refresh the other group members' expense details and Trust Score view.
+      getIO()?.to(expense.group.toString()).emit("expense_updated", updated);
+    } catch (socketError) {
+      console.warn("Expense acknowledgment update could not be delivered:", socketError);
+    }
     return res.json(updated);
   } catch (error) {
     console.error("Error acknowledging expense share:", error);
