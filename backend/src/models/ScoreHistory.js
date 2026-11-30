@@ -2,7 +2,8 @@ import mongoose from "mongoose";
 
 const scoreHistorySchema = new mongoose.Schema({
   user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-  score: { type: Number, required: true },
+  // Ineligible members can have real score adjustments tracked before a numerical score is available.
+  score: { type: Number, default: null },
   delta: { type: Number, default: 0 },
   reason: { type: String, default: "" },
   eventId: { type: String, default: null },
