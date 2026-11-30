@@ -538,28 +538,43 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       const latestEntry = historyRecords && historyRecords.length > 0 ? historyRecords[0] : null;
       if (latestEntry) {
         const daysAgo = Math.max(0, Math.round((Date.now() - new Date(latestEntry.createdAt).getTime()) / (1000 * 60 * 60 * 24)));
-        const delta = report.score - latestEntry.score;
+        // Event-driven checkpoints already store the actual delta. When the live
+        // calculation matches that checkpoint, keep its movement visible rather
+        // than replacing the trend with a misleading 0-point difference.
+        const scoreMatchesLatest = Number(latestEntry.score) === report.score;
+        const storedDelta = Number.isFinite(Number(latestEntry.delta)) ? Number(latestEntry.delta) : 0;
+        const delta = scoreMatchesLatest && latestEntry.eventType === "score_adjustment"
+          ? storedDelta
+          : report.score - latestEntry.score;
+        const previousScore = scoreMatchesLatest && latestEntry.eventType === "score_adjustment"
+          ? report.score - delta
+          : latestEntry.score;
         scoreTrend = {
           delta,
-          previousScore: latestEntry.score,
+          previousScore,
           daysAgo,
         };
 
-        // Only insert if score changed or > 7 days passed since last checkpoint
+        // Only insert if score changed or > 7 days passed since last checkpoint.
         if (latestEntry.score !== report.score || daysAgo >= 7) {
+          const penalties = report.signalBreakdown
+            .filter((signal) => Number(signal.penaltyApplied) > 0)
+            .map((signal) => `${signal.label} (-${signal.penaltyApplied} pts)`);
+          const bonuses = report.signalBreakdown
+            .filter((signal) => Number(signal.bonusApplied) > 0)
+            .map((signal) => `${signal.label} (+${signal.bonusApplied} pts)`);
           const reason = delta > 0
-            ? `Score improved by +${delta} pt${delta !== 1 ? 's' : ''} through verified on-time payments`
+            ? `Trust Score improved by +${delta} pt${delta !== 1 ? "s" : ""}${bonuses.length ? `: ${bonuses.join(", ")}` : " through improved repayment and contribution activity"}`
             : delta < 0
-            ? `Score adjusted by ${delta} pt${delta !== -1 ? 's' : ''} due to pending delay or dispute`
-            : `Weekly health check verification`;
+              ? `Trust Score decreased by ${Math.abs(delta)} pt${delta !== -1 ? "s" : ""}${penalties.length ? `: ${penalties.join(", ")}` : " due to changes in recent repayment activity"}`
+              : "Weekly Trust Score verification";
 
           const eventType = delta !== 0 ? "score_adjustment" : "weekly_snapshot";
-          // Stable UTC ISO-week event keys make weekly snapshots idempotent
-          // across concurrent mentor requests.
-          let eventId = null;
-          if (eventType === "weekly_snapshot") {
-            eventId = `weekly_snapshot:${getIsoWeekKey(new Date())}`;
-          }
+          // Concurrent refreshes seeing the same previous score use the same
+          // event key; sequential changes have a new previous-entry identity.
+          const eventId = eventType === "weekly_snapshot"
+            ? `weekly_snapshot:${getIsoWeekKey(new Date())}`
+            : `score_adjustment:${latestEntry._id}:${report.score}`;
 
           const newlyCreated = await ScoreHistory.create({
             user: req.user.id,
@@ -586,6 +601,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
           delta: 0,
           reason: "Initial baseline score recorded",
           eventType: "initial_baseline",
+          eventId: "initial_baseline",
           createdAt: new Date(),
         });
         recentHistory.unshift({
