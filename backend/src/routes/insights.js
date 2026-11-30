@@ -304,6 +304,9 @@ router.get("/trust-score/group/:groupId", protect, requireVerified, trustScoreRa
 router.get("/trust-score/:userId", protect, requireVerified, trustScoreRateLimiter, async (req, res) => {
   try {
     const targetUserId = req.params.userId;
+    if (!mongoose.isValidObjectId(targetUserId)) {
+      return res.status(400).json({ message: "Invalid user id." });
+    }
 
     // Access-control runs on every request, even cache hits.
     // This ensures a user who leaves a shared group loses access immediately
