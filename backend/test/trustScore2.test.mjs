@@ -507,7 +507,7 @@ async function runTrustScore2Tests() {
     const proposedSchedule = await SettlementSchedule.create({
       group: testGroup._id,
       from: userA._id,
-      to: userB._id,
+      to: userC._id,
       amount: 75,
       dueDate: new Date(scoreNow.getTime() - 2 * 864e5),
       timeZone: "UTC",
