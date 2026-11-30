@@ -39,11 +39,11 @@ const formatAmount = (amount) =>
  */
 export async function processPendingSettlementTrustScoreStages({ now = new Date() } = {}) {
   const latestDateToScan = new Date(now.getTime() - 3 * 86400000);
-  const earliestDateToScan = new Date(now.getTime() - 16 * 86400000);
   const settlements = await Settlement.find({
     status: { $in: ["pending", "expired"] },
-    createdAt: { $lte: latestDateToScan, $gte: earliestDateToScan },
+    createdAt: { $lte: latestDateToScan },
   })
+    .sort({ createdAt: -1 })
     .select("_id from createdAt")
     .limit(1000)
     .lean();
@@ -89,7 +89,12 @@ const emitCreated = (userId, notification) => {
 };
 
 export async function processSettlementScheduleReminders({ now = new Date() } = {}) {
-  await processPendingSettlementTrustScoreStages({ now });
+  try {
+    await processPendingSettlementTrustScoreStages({ now });
+  } catch (scoreError) {
+    console.warn("Pending-settlement Trust Score scan failed:", scoreError.message);
+  }
+
   const schedules = await SettlementSchedule.find({
     status: "accepted",
     active: true,
