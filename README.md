@@ -295,7 +295,7 @@ All 17 tools are defined in [`backend/src/services/mentorTools.js`](backend/src/
 | **Settl Data** | `getExpenseBreakdown` | `months` (optional): 1 to 12, default 3 | Categorical spending breakdown (food, rent, groceries, shopping, etc.) with amounts and percentage shares. |
 | **Settl Data** | `getExpenseDetails` | `months` (optional): 1 to 12, default 3; `limit` (optional): 1 to 50, default 30; `category` (optional): supported expense category | Individual shared expenses with date, description, category, group, full group bill, and the authenticated user’s allocated share. Requires mentoring consent. |
 | **Settl Data** | `getSpendingTrend` | `months` (optional): 1 to 12, default 6 | Monthly spending trends (up to 12 months) showing group share spending, upfront payments, and expense counts. |
-| **Settl Data** | `getTrustScoreDetails` | None | Trust Score (0–100), score band, promptness hours, on-time rate, dispute count, and 4 dimension sub-scores. |
+| **Settl Data** | `getTrustScoreDetails` | None | Trust Score (0–100), score band, promptness hours, on-time rate, dispute deductions, overdue deductions, upfront bonuses, and weighted dimension sub-scores. |
 | **Settl Data** | `getTrustScoreHistory` | None | Historical Trust Score snapshots from `ScoreHistory` (up to 20 entries) with score and timestamp. |
 | **Settl Data** | `getSettlementHistory` | `limit` (optional): 1 to 50, default 10 | Recent settlement history showing group, amount, status, direction (paid/received), counterpart, and date. |
 | **Profile** | `getUserProfile` | None | User financial profile (status, income, savings target, risk comfort, language, active goals); requires consent. |
