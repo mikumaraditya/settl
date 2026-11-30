@@ -29,6 +29,14 @@ const notifyGroupMembersChanged = (groupId, removedUserId = null) => {
   }
 };
 
+const notifyGroupDeleted = (groupId) => {
+  try {
+    getIO().to(groupId.toString()).emit("group_deleted", { groupId: groupId.toString() });
+  } catch (socketError) {
+    console.warn("Group deletion refresh could not be broadcast:", socketError.message);
+  }
+};
+
 router.use(protect, requireVerified);
 
 const groupCreateLimiter = rateLimit({
@@ -808,6 +816,7 @@ router.delete("/:id", async (req, res) => {
       });
     }
 
+    notifyGroupDeleted(lock._id);
     deletionMutationId = null;
     lockedGroupId = null;
     const affectedUsers = lock.members.map((member) => member.user);
