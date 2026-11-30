@@ -624,7 +624,7 @@ export const MENTOR_TOOLS_REGISTRY = [
       properties: {},
     },
     handler: async (userId) => {
-      const history = await ScoreHistory.find({ user: userId })
+      const history = await ScoreHistory.find({ user: userId, eventType: { $ne: "score_signal" } })
         .sort({ createdAt: -1 })
         .limit(20)
         .lean();
