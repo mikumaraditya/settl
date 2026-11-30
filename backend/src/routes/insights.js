@@ -323,6 +323,60 @@ const trustScoreRateLimiter = rateLimit({
   message: { message: "Too many requests, please slow down." },
 });
 
+// Fetch every visible leaderboard score in one authorized request. Batch the
+// calculations to avoid opening an unbounded number of MongoDB queries at once.
+router.get("/trust-score/group/:groupId", protect, requireVerified, trustScoreRateLimiter, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.groupId)) {
+      return res.status(400).json({ message: "Invalid group id." });
+    }
+    const group = await Group.findById(req.params.groupId).select("members").lean();
+    if (!group) return res.status(404).json({ message: "Group not found." });
+    const memberIds = [...new Set((group.members || []).map((member) => String(member.user)).filter(Boolean))];
+    if (!memberIds.includes(req.user.id)) {
+      return res.status(403).json({ message: "You are not a member of this group." });
+    }
+
+    const bypassCache = req.query.bypassCache === "true";
+    const scores = {};
+    const batchSize = 10;
+    for (let offset = 0; offset < memberIds.length; offset += batchSize) {
+      const batch = memberIds.slice(offset, offset + batchSize);
+      const results = await Promise.all(batch.map(async (memberId) => {
+        const cacheKey = String(memberId);
+        const cached = trustScoreCache.get(cacheKey);
+        if (!bypassCache && cached && cached.expiresAt > Date.now()) {
+          return [memberId, cached.data];
+        }
+
+        try {
+          const startedGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
+          const result = await getTrustScoreForUser(memberId);
+          const currentGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
+          if (!bypassCache && shouldStoreTrustScoreCacheResult(startedGeneration, currentGeneration)) {
+            trustScoreCache.set(cacheKey, {
+              data: result,
+              expiresAt: Date.now() + TRUST_SCORE_CACHE_TTL_MS,
+            });
+          }
+          return [memberId, result];
+        } catch (scoreError) {
+          console.warn(`Group leaderboard score failed for ${memberId}:`, scoreError.message);
+          return [memberId, null];
+        }
+      }));
+      for (const [memberId, score] of results) {
+        if (score) scores[memberId] = score;
+      }
+    }
+
+    return res.json({ scores });
+  } catch (error) {
+    console.error("Error fetching group Trust Scores:", error);
+    return res.status(500).json({ message: "Unable to load group Trust Scores." });
+  }
+});
+
 router.get("/trust-score/:userId", protect, requireVerified, trustScoreRateLimiter, async (req, res) => {
   try {
     const targetUserId = req.params.userId;
