@@ -614,7 +614,6 @@ export const MENTOR_TOOLS_REGISTRY = [
         totalSettlements: activity.settlements,
         disputedSettlements: report.signals?.rejectionsCount || 0,
       };
-    }
     },
   },
   {
