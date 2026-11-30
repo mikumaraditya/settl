@@ -13,6 +13,7 @@ import { computeMentorReport, getIsoWeekKey, calculateUpfrontContributionBonus }
 import { getTrustScoreForUser, getOverdueRepaymentSchedules, recordTrustScoreSnapshot } from "../src/routes/insights.js";
 import { calculateOverduePenaltyPoints } from "../src/utils/financialMentor.js";
 import { processPendingSettlementTrustScoreStages } from "../src/services/settlementReminderWorker.js";
+import { recordTrustScoreSnapshot } from "../src/routes/insights.js";
 import { MENTOR_TOOLS_REGISTRY } from "../src/services/mentorTools.js";
 import { recordScheduleAcceptanceTrustScore } from "../src/routes/settlements.js";
 
@@ -149,6 +150,7 @@ async function runTrustScore2Tests() {
   const userA = await User.create({ name: "TrustUserA", email: `trust_a_${timestamp}@test.com`, password: "password123", isEmailVerified: true });
   const userB = await User.create({ name: "TrustUserB", email: `trust_b_${timestamp}@test.com`, password: "password123", isEmailVerified: true });
   const userC = await User.create({ name: "TrustUserC", email: `trust_c_${timestamp}@test.com`, password: "password123", isEmailVerified: true });
+  const userD = await User.create({ name: "TrustUserD", email: `trust_d_${timestamp}@test.com`, password: "password123", isEmailVerified: true });
 
   const testGroup = await Group.create({
     name: `Trust Test Group ${timestamp}`,
@@ -180,6 +182,36 @@ async function runTrustScore2Tests() {
     } else {
       console.error("  ❌ FAIL: Activity metrics not present or inaccurate:", res.activity);
     }
+  }
+
+  // TEST 1A: Losing the final group records a non-numeric score-availability transition.
+  console.log("\\n[TEST 1A] Last-group removal updates Trust Score availability");
+  {
+    const before = await getTrustScoreForUser(userD._id.toString());
+    if (before.status !== "not_enough_data" || before.score !== null) {
+      throw new Error(`A user with no groups must not have a numerical Trust Score: ${JSON.stringify(before)}`);
+    }
+    const event = {
+      eventId: `member_removed:last-group:${userD._id}`,
+      reason: "You left your last group",
+    };
+    const first = await recordTrustScoreSnapshot(userD._id, event);
+    const retry = await recordTrustScoreSnapshot(userD._id, event);
+    const entries = await ScoreHistory.find({
+      user: userD._id,
+      eventType: "score_signal",
+      eventId: event.eventId,
+    }).lean();
+    if (
+      first?.eventType !== "score_signal" ||
+      first.score !== null ||
+      !first.reason.includes("no longer a member of any group") ||
+      retry?._id?.toString() !== first._id.toString() ||
+      entries.length !== 1
+    ) {
+      throw new Error(`A last-group membership change must be a single non-numeric signal: ${JSON.stringify({ first, retry, entries })}`);
+    }
+    console.log("  PASS: Last-group removal is recorded once without inventing a numeric score");
   }
 
   // TEST 1B: New members can see real penalties before their numerical score unlocks.
@@ -615,9 +647,9 @@ async function runTrustScore2Tests() {
   await Settlement.deleteMany({ group: testGroup._id });
   await SettlementSchedule.deleteMany({ group: testGroup._id });
   await Expense.deleteMany({ group: testGroup._id });
-  await ScoreHistory.deleteMany({ user: { $in: [userA._id, userB._id, userC._id] } });
+  await ScoreHistory.deleteMany({ user: { $in: [userA._id, userB._id, userC._id, userD._id] } });
   await Group.findByIdAndDelete(testGroup._id);
-  await User.deleteMany({ _id: { $in: [userA._id, userB._id, userC._id] } });
+  await User.deleteMany({ _id: { $in: [userA._id, userB._id, userC._id, userD._id] } });
   await mongoose.disconnect();
 
   console.log("==================================================");
