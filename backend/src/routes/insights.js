@@ -201,9 +201,91 @@ export async function getTrustScoreForUser(userId) {
     status: "ready",
     score: report.score,
     scoreBand: report.scoreBand,
+    scoreBandSummary: report.scoreBandSummary,
+    signalBreakdown: report.signalBreakdown,
+    deductions: report.signalBreakdown
+      .filter((signal) => Number(signal.penaltyApplied) > 0)
+      .map((signal) => ({
+        key: signal.key,
+        label: signal.label,
+        points: Number(signal.penaltyApplied),
+        description: signal.description,
+      })),
+    bonuses: report.signalBreakdown
+      .filter((signal) => Number(signal.bonusApplied) > 0)
+      .map((signal) => ({
+        key: signal.key,
+        label: signal.label,
+        points: Number(signal.bonusApplied),
+        description: signal.description,
+      })),
     overdueRepaymentCount: report.signals.overdueRepaymentCount,
     overduePenaltyPoints: report.signals.overduePenaltyPoints,
   };
+}
+
+/**
+ * Persist an idempotent Trust Score checkpoint after a financial event or a
+ * time-based penalty transition. The score itself is always recomputed from
+ * the authoritative financial records; this ledger stores the before/after
+ * delta and a human-readable reason, not a second source of truth.
+ */
+export async function recordTrustScoreSnapshot(userId, { eventId, reason, createdAt = new Date() } = {}) {
+  if (!userId || typeof eventId !== "string" || !eventId.trim()) return null;
+
+  const userKey = String(userId);
+  const stableEventId = eventId.trim().slice(0, 180);
+  const existing = await ScoreHistory.findOne({
+    user: userKey,
+    eventType: "score_adjustment",
+    eventId: stableEventId,
+  }).lean();
+  if (existing) return existing;
+
+  const snapshot = await getTrustScoreForUser(userKey);
+  if (snapshot.status !== "ready" || !Number.isFinite(snapshot.score)) return null;
+
+  const latest = await ScoreHistory.findOne({ user: userKey })
+    .sort({ createdAt: -1, _id: -1 })
+    .lean();
+  const delta = latest ? snapshot.score - latest.score : 0;
+  const changeText = delta > 0
+    ? `Trust Score increased by ${delta} point${delta === 1 ? "" : "s"}`
+    : delta < 0
+      ? `Trust Score decreased by ${Math.abs(delta)} point${delta === -1 ? "" : "s"}`
+      : "Trust Score unchanged";
+  const entryReason = [reason?.trim(), changeText].filter(Boolean).join(" — ");
+
+  try {
+    const entry = await ScoreHistory.create({
+      user: userKey,
+      score: snapshot.score,
+      delta,
+      reason: entryReason,
+      eventType: "score_adjustment",
+      eventId: stableEventId,
+      createdAt,
+    });
+    clearInsightCaches([userKey]);
+    return entry;
+  } catch (error) {
+    // A duplicate means another request/worker already recorded this event.
+    if (error?.code === 11000) {
+      return ScoreHistory.findOne({
+        user: userKey,
+        eventType: "score_adjustment",
+        eventId: stableEventId,
+      }).lean();
+    }
+    throw error;
+  }
+}
+
+export async function recordTrustScoreSnapshots(userIds, eventId, reason) {
+  const uniqueUserIds = [...new Set((userIds || []).filter(Boolean).map(String))];
+  return Promise.all(uniqueUserIds.map((userId) =>
+    recordTrustScoreSnapshot(userId, { eventId, reason })
+  ));
 }
 
 // Rate limiter for trust-score — much higher than /mentor (no Gemini cost),
