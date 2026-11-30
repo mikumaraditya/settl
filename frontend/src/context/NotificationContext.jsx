@@ -27,6 +27,7 @@ export function NotificationProvider({ children }) {
   const { user } = useAuth()
   const notificationUserId = user?._id?.toString?.() || null
   const [serverUnreadCount, setServerUnreadCount] = useState(0)
+  const [trustScoreVersion, setTrustScoreVersion] = useState(0)
   const [notificationState, setNotificationState] = useState(() => ({
     userId: notificationUserId,
     items: loadStored(notificationUserId),
@@ -212,6 +213,10 @@ export function NotificationProvider({ children }) {
       )
     }
 
+    const onTrustScoreUpdated = () => {
+      setTrustScoreVersion((version) => version + 1)
+    }
+
     const onNotificationCreated = (notification) => {
       if (!notification?.id) return
       setNotifications(prev => {
@@ -276,6 +281,7 @@ export function NotificationProvider({ children }) {
     socket.on('schedule_rejected',             onScheduleRejected)
     socket.on('schedule_cancelled',            onScheduleCancelled)
     socket.on('notification_created',          onNotificationCreated)
+    socket.on('trust_score_updated',           onTrustScoreUpdated)
     socket.on('settlement_disputed',           onSettlementDisputed)
     socket.on('settlement_resolved',           onSettlementResolved)
     socket.on('settlement_evidence_submitted', onEvidenceSubmitted)
@@ -290,6 +296,7 @@ export function NotificationProvider({ children }) {
       socket.off('schedule_rejected',            onScheduleRejected)
       socket.off('schedule_cancelled',           onScheduleCancelled)
       socket.off('notification_created',         onNotificationCreated)
+      socket.off('trust_score_updated',          onTrustScoreUpdated)
       socket.off('settlement_disputed',          onSettlementDisputed)
       socket.off('settlement_resolved',          onSettlementResolved)
       socket.off('settlement_evidence_submitted', onEvidenceSubmitted)
@@ -333,7 +340,7 @@ export function NotificationProvider({ children }) {
   }
 
   return (
-    <NotificationContext.Provider value={{ notifications, unreadCount, markAllRead, markRead, clearAll, joinGroup }}>
+    <NotificationContext.Provider value={{ notifications, unreadCount, trustScoreVersion, markAllRead, markRead, clearAll, joinGroup }}>
       {children}
     </NotificationContext.Provider>
   )
