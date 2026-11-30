@@ -1017,6 +1017,7 @@ export default function GroupDetail() {
         }
       }
     }
+    const onGroupDeleted = () => navigate('/dashboard')
     const onMessageCreated = (message) => {
       setMessages(prev => {
         if (prev.some(m => m._id === message._id)) return prev;
@@ -1046,6 +1047,7 @@ export default function GroupDetail() {
     socket.on('schedule_completed',            onScheduleChanged)
     socket.on('trust_score_updated',           onTrustScoreUpdated)
     socket.on('group_members_updated',         onGroupMembersUpdated)
+    socket.on('group_deleted',                onGroupDeleted)
     socket.on('message_created',              onMessageCreated)
 
     return () => {
@@ -1061,6 +1063,7 @@ export default function GroupDetail() {
       socket.off('schedule_completed',            onScheduleChanged)
       socket.off('trust_score_updated',           onTrustScoreUpdated)
       socket.off('group_members_updated',         onGroupMembersUpdated)
+      socket.off('group_deleted',                onGroupDeleted)
       socket.off('message_created',              onMessageCreated)
       socket.disconnect()
       socketRef.current = null
