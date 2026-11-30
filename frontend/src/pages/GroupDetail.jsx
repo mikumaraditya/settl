@@ -382,37 +382,45 @@ export default function GroupDetail() {
   const [settlementLoadError, setSettlementLoadError] = useState('')
   const [memberScores, setMemberScores]             = useState({})
 
-  // Fetch trust scores for group members in parallel
-  useEffect(() => {
-    if (!group?.members) return;
+  // Fetch the latest score for every visible member. Do not skip already-loaded
+  // members: their score can change after any financial event or overdue stage.
+  const fetchMemberScores = useCallback(async () => {
+    const memberIds = [...new Set((group?.members || [])
+      .map((member) => member.user?._id)
+      .filter(Boolean)
+      .map(String))];
+    if (memberIds.length === 0) {
+      setMemberScores({});
+      return;
+    }
 
-    const fetchScores = async () => {
-      const promises = group.members
-        .map(m => m.user?._id)
-        .filter(id => id && !memberScores[id])
-        .map(async (id) => {
-          try {
-            const { data } = await axios.get(`/insights/trust-score/${id}`);
-            return { id, data };
-          } catch {
-            return { id, data: { status: "error", scoreBand: "N/A", score: null } };
-          }
-        });
+    const results = await Promise.all(memberIds.map(async (id) => {
+      try {
+        const { data } = await axios.get(`/insights/trust-score/${id}`);
+        return { id, data };
+      } catch {
+        return null;
+      }
+    }));
 
-      if (promises.length === 0) return;
-
-      const results = await Promise.all(promises);
-      setMemberScores(prev => {
-        const next = { ...prev };
-        results.forEach(({ id, data }) => {
-          next[id] = data;
-        });
-        return next;
+    setMemberScores((previous) => {
+      const next = {};
+      memberIds.forEach((id) => {
+        next[id] = previous[id];
       });
-    };
+      results.filter(Boolean).forEach(({ id, data }) => {
+        next[id] = data;
+      });
+      return next;
+    });
+  }, [group?.members]);
 
-    fetchScores();
-  }, [group?.members, memberScores]);
+  const memberScoreRefreshRef = useRef(fetchMemberScores);
+  memberScoreRefreshRef.current = fetchMemberScores;
+
+  useEffect(() => {
+    void fetchMemberScores();
+  }, [fetchMemberScores]);
 
   // ── Socket ref ────────────────────────────────────────────────────────────────
   const socketRef = useRef(null)
@@ -754,6 +762,7 @@ export default function GroupDetail() {
       setExpenseError('')
       await Promise.all([
         fetchSettlements(),
+        fetchMemberScores(),
         ...(activityFetched ? [fetchActivity()] : []),
       ])
     } catch (err) {
@@ -776,6 +785,7 @@ export default function GroupDetail() {
     try {
       const { data } = await axios.patch(`/expenses/${expense._id}/splits/${user._id}/acknowledge`)
       setExpenses(prev => prev.map(item => item._id === data._id ? data : item))
+      await fetchMemberScores()
     } catch (error) {
       setExpenseAcknowledgeError(error.response?.data?.message || 'Unable to acknowledge this share right now.')
     } finally {
@@ -833,6 +843,7 @@ export default function GroupDetail() {
       setDeleteExpenseError('')
       await Promise.all([
         fetchSettlements(),
+        fetchMemberScores(),
         ...(activityFetched ? [fetchActivity()] : []),
       ])
     } catch (err) {
@@ -959,17 +970,23 @@ export default function GroupDetail() {
     socket.emit('join_group', id)
     joinGroup(id)
 
-    // Expense events
+    const refreshScoresFromSocket = () => {
+      void memberScoreRefreshRef.current?.()
+    }
+
+    // Expense events update both the ledger view and member Trust Scores.
     const onExpenseAdded = (expense) => {
       setNow(Date.now())
       setExpenses(prev => prev.some(item => item._id === expense._id)
         ? prev.map(item => item._id === expense._id ? expense : item)
         : [expense, ...prev])
       fetchSettlements()
+      refreshScoresFromSocket()
     }
     const onExpenseDeleted = ({ expenseId }) => {
       setExpenses(prev => prev.filter(e => e._id !== expenseId))
       fetchSettlements()
+      refreshScoresFromSocket()
     }
     const onExpenseUpdated = (updatedExpense) => {
       setNow(Date.now())
@@ -977,12 +994,16 @@ export default function GroupDetail() {
         expense._id === updatedExpense._id ? updatedExpense : expense
       ))
       fetchSettlements()
+      refreshScoresFromSocket()
     }
 
-    // Settlement events — refresh smart settlement widget
-    const onSettlementDone      = () => fetchSettlements()
-    const onSettlementUndone    = () => fetchSettlements()
-    const onSettlementRequested = () => fetchSettlements()
+    // Settlement and schedule lifecycle events can change score eligibility,
+    // repayment reliability, or an active overdue penalty.
+    const onSettlementDone = () => { fetchSettlements(); refreshScoresFromSocket() }
+    const onSettlementUndone = () => { fetchSettlements(); refreshScoresFromSocket() }
+    const onSettlementRequested = () => { fetchSettlements(); refreshScoresFromSocket() }
+    const onScheduleChanged = () => { fetchSettlements(); refreshScoresFromSocket() }
+    const onTrustScoreUpdated = () => refreshScoresFromSocket()
     const onMessageCreated = (message) => {
       setMessages(prev => {
         if (prev.some(m => m._id === message._id)) return prev;
@@ -1007,6 +1028,10 @@ export default function GroupDetail() {
     socket.on('settlement_done',              onSettlementDone)
     socket.on('settlement_undone',            onSettlementUndone)
     socket.on('settlement_requested',         onSettlementRequested)
+    socket.on('schedule_accepted',             onScheduleChanged)
+    socket.on('schedule_cancelled',            onScheduleChanged)
+    socket.on('schedule_completed',            onScheduleChanged)
+    socket.on('trust_score_updated',           onTrustScoreUpdated)
     socket.on('message_created',              onMessageCreated)
 
     return () => {
@@ -1017,6 +1042,10 @@ export default function GroupDetail() {
       socket.off('settlement_done',              onSettlementDone)
       socket.off('settlement_undone',            onSettlementUndone)
       socket.off('settlement_requested',         onSettlementRequested)
+      socket.off('schedule_accepted',             onScheduleChanged)
+      socket.off('schedule_cancelled',            onScheduleChanged)
+      socket.off('schedule_completed',            onScheduleChanged)
+      socket.off('trust_score_updated',           onTrustScoreUpdated)
       socket.off('message_created',              onMessageCreated)
       socket.disconnect()
       socketRef.current = null
@@ -2300,6 +2329,14 @@ export default function GroupDetail() {
                           </div>
                         </div>
                       </div>
+                      {scoreData?.status === "ready" && scoreData.deductions?.length > 0 && (
+                        <p
+                          className="mt-1 text-[9px] font-semibold text-rose-400 leading-snug"
+                          title={scoreData.deductions.map((item) => `${item.label}: -${item.points} pts. ${item.description}`).join("\n")}
+                        >
+                          {scoreData.deductions.reduce((total, item) => total + item.points, 0)} Trust Score penalty points · {scoreData.deductions.map((item) => item.label).join(", ")}
+                        </p>
+                      )}
                       <div className="flex items-center gap-2 flex-shrink-0">
                         {m.role === 'admin'
                           ? <span className="text-[8px] font-bold bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded-lg uppercase">Admin</span>
