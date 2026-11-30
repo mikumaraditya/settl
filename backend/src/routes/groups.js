@@ -13,9 +13,21 @@ import SettlementSchedule from '../models/SettlementSchedule.js';
 import protect from '../middleware/auth.js';
 import requireVerified from '../middleware/requireVerified.js';
 import { clearInsightCaches, recordTrustScoreSnapshot, recordTrustScoreSnapshots } from './insights.js';
+import { getIO } from '../socket.js';
 import simplifyDebts from '../utils/debtSimplify.js';
 
 const router = express.Router();
+
+const notifyGroupMembersChanged = (groupId, removedUserId = null) => {
+  try {
+    getIO().to(groupId.toString()).emit("group_members_updated", {
+      groupId: groupId.toString(),
+      removedUserId: removedUserId ? String(removedUserId) : null,
+    });
+  } catch (socketError) {
+    console.warn("Group membership refresh could not be broadcast:", socketError.message);
+  }
+};
 
 router.use(protect, requireVerified);
 
@@ -356,6 +368,7 @@ router.post("/:id/members", async (req, res) => {
       type: "member_added",
       meta: { memberName: userToAdd.name, memberEmail: userToAdd.email },
     }).catch(error => console.error("Could not record member-added activity:", error));
+    notifyGroupMembersChanged(group._id);
 
     try {
       await releaseMembershipMutation(reservedGroupId, reservedMembershipLease);
@@ -531,6 +544,8 @@ router.delete("/:id/members/:userId", async (req, res) => {
       eventId: `member_removed:${group._id}:${targetId}:${updated.updatedAt?.getTime?.() || Date.now()}`,
       reason: `You left the group "${group.name}"`,
     }).catch((scoreError) => console.warn("Membership-change Trust Score update failed:", scoreError));
+
+    notifyGroupMembersChanged(group._id, targetId);
 
     if (isSelf) {
       ActivityLog.create({
