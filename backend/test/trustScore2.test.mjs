@@ -13,7 +13,6 @@ import { computeMentorReport, getIsoWeekKey, calculateUpfrontContributionBonus }
 import { getTrustScoreForUser, getOverdueRepaymentSchedules, recordTrustScoreSnapshot } from "../src/routes/insights.js";
 import { calculateOverduePenaltyPoints } from "../src/utils/financialMentor.js";
 import { processPendingSettlementTrustScoreStages } from "../src/services/settlementReminderWorker.js";
-import { recordTrustScoreSnapshot } from "../src/routes/insights.js";
 import { MENTOR_TOOLS_REGISTRY } from "../src/services/mentorTools.js";
 import { recordScheduleAcceptanceTrustScore } from "../src/routes/settlements.js";
 
