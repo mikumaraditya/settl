@@ -116,6 +116,18 @@ export const getMentorCopy = async (score, scoreBand, signalBreakdown, observati
   return fallbackMentorCopy(score, scoreBand, signalBreakdown, scoreTrend, whatIf);
 };
 
+async function broadcastTrustScoreUpdated(userKey) {
+  clearInsightCaches([userKey]);
+  try {
+    const groups = await Group.find({ "members.user": userKey }).select("_id").lean();
+    for (const group of groups) {
+      getIO()?.to(group._id.toString()).emit("trust_score_updated", { userId: userKey });
+    }
+  } catch (emitError) {
+    console.warn("Trust Score update broadcast failed:", emitError.message);
+  }
+}
+
 /**
  * Persist an idempotent Trust Score checkpoint after a financial event or a
  * time-based penalty transition. The score itself is always recomputed from
@@ -140,9 +152,50 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
   }
 
   const snapshot = await getTrustScoreForUser(userKey);
-  if (snapshot.status !== "ready" || !Number.isFinite(snapshot.score)) return null;
+  if (snapshot.status !== "ready" || !Number.isFinite(snapshot.score)) {
+    if (snapshot.status !== "new") return null;
 
-  const latest = await ScoreHistory.findOne({ user: userKey })
+    const existingSignal = await ScoreHistory.findOne({
+      user: userKey,
+      eventType: "score_signal",
+      eventId: stableEventId,
+    }).lean();
+    if (existingSignal) return existingSignal;
+
+    try {
+      const signalEntry = await ScoreHistory.create({
+        user: userKey,
+        score: null,
+        delta: 0,
+        reason: [
+          typeof reason === "string" ? reason.trim() : "",
+          "Adjustment tracked while building enough history for a numerical Trust Score",
+        ].filter(Boolean).join(" — "),
+        eventType: "score_signal",
+        eventId: stableEventId,
+        createdAt,
+      });
+      // New members also need live updates when a time-based deduction changes.
+      await broadcastTrustScoreUpdated(userKey);
+      return signalEntry;
+    } catch (error) {
+      if (error?.code === 11000) {
+        return ScoreHistory.findOne({
+          user: userKey,
+          eventType: "score_signal",
+          eventId: stableEventId,
+        }).lean();
+      }
+      throw error;
+    }
+  }
+
+  // Signal-only rows are not numeric snapshots and must never affect a later
+  // score delta or the visible numeric history timeline.
+  const latest = await ScoreHistory.findOne({
+    user: userKey,
+    eventType: { $ne: "score_signal" },
+  })
     .sort({ createdAt: -1, _id: -1 })
     .lean();
   const delta = latest ? snapshot.score - latest.score : 0;
@@ -163,15 +216,7 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
       eventId: stableEventId,
       createdAt,
     });
-    clearInsightCaches([userKey]);
-    try {
-      const groups = await Group.find({ "members.user": userKey }).select("_id").lean();
-      for (const group of groups) {
-        getIO()?.to(group._id.toString()).emit("trust_score_updated", { userId: userKey });
-      }
-    } catch (emitError) {
-      console.warn("Trust Score update broadcast failed:", emitError.message);
-    }
+    await broadcastTrustScoreUpdated(userKey);
     return entry;
   } catch (error) {
     // A duplicate means another request/worker already recorded this event.
