@@ -478,6 +478,20 @@ async function runTrustScore2Tests() {
     throw new Error(`Unexpected overdue score values: ${JSON.stringify({ baselineScore, overdueScore })}`);
   }
 
+  const finnReadyReport = await MENTOR_TOOLS_REGISTRY
+    .find((tool) => tool.name === "getTrustScoreDetails")
+    .handler(userA._id.toString());
+  const finnReadyOverdue = finnReadyReport.deductions?.find((item) => item.key === "overdueRepayments");
+  if (
+    finnReadyReport.status !== overdueScore.status ||
+    finnReadyReport.score !== overdueScore.score ||
+    finnReadyReport.scoreBand !== overdueScore.scoreBand ||
+    finnReadyOverdue?.points !== 2
+  ) {
+    throw new Error(`Finn's eligible Trust Score must match the canonical calculation: ${JSON.stringify(finnReadyReport)}`);
+  }
+  console.log("  PASS: Finn's eligible score, score band, and overdue deduction match the canonical calculation");
+
   await SettlementSchedule.updateOne({ _id: overdueSchedule._id }, { $set: { status: "payment_pending" } });
   const paymentPendingScore = await getTrustScoreForUser(userA._id.toString());
   if (paymentPendingScore.score === baselineScore.score && paymentPendingScore.overdueRepaymentCount === 0) {
