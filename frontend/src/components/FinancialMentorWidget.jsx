@@ -633,19 +633,20 @@ export default function FinancialMentorWidget() {
                       {mentor?.signalBreakdown && mentor.signalBreakdown.length > 0 ? (
                         <div className="flex flex-col gap-2.5">
                           {mentor.signalBreakdown.map((sig, idx) => {
-                            const isDispute = sig.key === 'reliabilityIncidents';
+                            const isPenalty = Number(sig.penaltyApplied) > 0;
+                            const isBonus = Number(sig.bonusApplied) > 0;
                             const val = sig.value;
-                            const barColor = isDispute
-                              ? sig.penaltyApplied > 0
-                                ? 'bg-rose-500'
-                                : 'bg-emerald-500'
-                              : val >= 80
-                              ? 'bg-emerald-500'
-                              : val >= 60
-                              ? 'bg-indigo-500'
-                              : val >= 40
-                              ? 'bg-amber-500'
-                              : 'bg-rose-500';
+                            const barColor = isPenalty
+                              ? 'bg-rose-500'
+                              : isBonus
+                                ? 'bg-emerald-500'
+                                : val >= 80
+                                  ? 'bg-emerald-500'
+                                  : val >= 60
+                                    ? 'bg-indigo-500'
+                                    : val >= 40
+                                      ? 'bg-amber-500'
+                                      : 'bg-rose-500';
 
                             return (
                               <div
@@ -669,7 +670,7 @@ export default function FinancialMentorWidget() {
                                     )}
                                   </div>
                                   <span className="text-xs font-extrabold text-slate-900 dark:text-white tabular-nums">
-                                    {isDispute && sig.penaltyApplied > 0 ? `-${sig.penaltyApplied} pts` : `${val}/100`}
+                                    {isPenalty ? `-${sig.penaltyApplied} pts` : isBonus ? `+${sig.bonusApplied} pts` : `${val}/100`}
                                   </span>
                                 </div>
 
