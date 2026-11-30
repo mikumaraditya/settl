@@ -132,7 +132,14 @@ async function runTrustScore2Tests() {
       && options?.partialFilterExpression?.eventType === "weekly_snapshot"
     );
     if (!weeklyIndex) throw new Error("Missing unique weekly snapshot index on ScoreHistory");
-    console.log("  ✅ PASS: Weekly snapshots have a unique event index");
+
+    const adjustmentIndex = ScoreHistory.schema.indexes().find(([keys, options]) =>
+      keys.user === 1 && keys.eventType === 1 && keys.eventId === 1 &&
+      options?.unique === true &&
+      options?.partialFilterExpression?.eventId?.$type === "string"
+    );
+    if (!adjustmentIndex) throw new Error("Missing unique event index for Trust Score adjustments");
+    console.log("  ✅ PASS: Weekly snapshots and financial event adjustments have unique event indexes");
   }
 
 
