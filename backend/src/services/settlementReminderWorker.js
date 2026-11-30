@@ -180,9 +180,6 @@ export async function processSettlementScheduleReminders({ now = new Date() } = 
           if (created) {
             emitCreated(participant.userId, created);
             createdCount += 1;
-            if (reminderStage === "overdue") {
-              clearInsightCaches([schedule.from._id.toString()]);
-            }
           }
         }
       } catch (error) {
