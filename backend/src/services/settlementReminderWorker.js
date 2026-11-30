@@ -1,6 +1,6 @@
 import Notification from "../models/Notification.js";
 import SettlementSchedule from "../models/SettlementSchedule.js";
-import { clearInsightCaches, recordTrustScoreSnapshot } from "../routes/insights.js";
+import { recordTrustScoreSnapshot } from "../routes/insights.js";
 import { getIO } from "../socket.js";
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000;
@@ -89,7 +89,6 @@ export async function processSettlementScheduleReminders({ now = new Date() } = 
                 : overdueDays <= 60
                   ? "overdue-day-31-60"
                   : "overdue-day-61-plus";
-      clearInsightCaches([schedule.from._id.toString()]);
       await recordTrustScoreSnapshot(schedule.from._id, {
         eventId: `schedule_overdue:${schedule._id}:${penaltyStage}`,
         reason: `Your agreed repayment is ${overdueDays} day${overdueDays === 1 ? "" : "s"} overdue`,
