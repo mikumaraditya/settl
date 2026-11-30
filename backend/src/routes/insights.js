@@ -331,19 +331,22 @@ router.get("/trust-score/:userId", protect, requireVerified, trustScoreRateLimit
       }
     }
 
-    // Serve from cache if still fresh
+    // A caller that just received a financial-event socket update can bypass
+    // process-local cache state. This matters when requests are routed across
+    // multiple app instances, where another instance cannot evict this Map.
+    const bypassCache = req.query.bypassCache === "true";
     const cacheKey = String(targetUserId);
     const cached = trustScoreCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (!bypassCache && cached && cached.expiresAt > Date.now()) {
       return res.json(cached.data);
     }
 
-    // Compute fresh and cache. Mutations can invalidate while this request is
-    // in-flight, so only store if the generation remains unchanged.
+    // Mutations can invalidate while this request is in-flight, so only store
+    // ordinary cacheable reads when the generation remains unchanged.
     const startedGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
     const result = await getTrustScoreForUser(targetUserId);
     const currentGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
-    if (shouldStoreTrustScoreCacheResult(startedGeneration, currentGeneration)) {
+    if (!bypassCache && shouldStoreTrustScoreCacheResult(startedGeneration, currentGeneration)) {
       trustScoreCache.set(cacheKey, {
         data: result,
         expiresAt: Date.now() + TRUST_SCORE_CACHE_TTL_MS,
@@ -633,11 +636,16 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       : null;
 
     // --- Why Facts ---
-    // Plain-language facts derived from observation data, suitable for display in the widget.
-    // Only include a fact when it's actually informative (skip zero-pending, skip if no settlements).
-    const pendingSettlementsCount = settlements.filter(s => s.status === "pending").length;
-    const confirmedSettlementsCount = settlements.filter(s => !s.status || s.status === "confirmed").length;
-    const totalSettlementsForWhy = settlements.length;
+    // Keep explanatory confirmation rates aligned with the score calculation:
+    // cancelled and rejected attempts are not repayment-reliability activity.
+    const eligibleSettlements = settlements.filter(
+      (settlement) => !["cancelled", "rejected"].includes(settlement.status),
+    );
+    const pendingSettlementsCount = eligibleSettlements.filter((s) => s.status === "pending").length;
+    const confirmedSettlementsCount = eligibleSettlements.filter(
+      (s) => !s.status || s.status === "confirmed",
+    ).length;
+    const totalSettlementsForWhy = eligibleSettlements.length;
     const onTimePercent = totalSettlementsForWhy > 0
       ? Math.round((confirmedSettlementsCount / totalSettlementsForWhy) * 100)
       : null;
@@ -662,7 +670,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       whyFacts.push({
         icon: onTimePercent >= 80 ? "check_circle" : "warning",
         sentiment: onTimePercent >= 80 ? "good" : "warning",
-        text: `${onTimePercent}% of your payments were confirmed on time`,
+        text: `${onTimePercent}% of your repayment requests were confirmed by the receiver`,
       });
     }
     // Upfront contribution — show if >= 3 expenses
