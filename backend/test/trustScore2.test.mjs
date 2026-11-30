@@ -183,34 +183,86 @@ async function runTrustScore2Tests() {
     }
   }
 
-  // TEST 1A: Losing the final group records a non-numeric score-availability transition.
+  // TEST 1A: Removing the final group moves a previously scored member to N/A and emits a ledger signal.
   console.log("\\n[TEST 1A] Last-group removal updates Trust Score availability");
   {
+    const lastGroup = await Group.create({
+      name: `Last Group Trust Test ${timestamp}`,
+      members: [{ user: userD._id }, { user: userB._id }],
+      createdBy: userD._id,
+    });
+    const now = new Date();
+    const currentMonthDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const previousMonthDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 15));
+    await Expense.create([
+      {
+        description: "Last-group baseline expense one",
+        amount: 100,
+        paidBy: userD._id,
+        group: lastGroup._id,
+        splits: [{ user: userD._id, amount: 100, paid: true }],
+        splitType: "exact",
+        createdAt: previousMonthDate,
+      },
+      {
+        description: "Last-group baseline expense two",
+        amount: 100,
+        paidBy: userD._id,
+        group: lastGroup._id,
+        splits: [{ user: userD._id, amount: 100, paid: true }],
+        splitType: "exact",
+        createdAt: currentMonthDate,
+      },
+      {
+        description: "Last-group baseline expense three",
+        amount: 100,
+        paidBy: userD._id,
+        group: lastGroup._id,
+        splits: [{ user: userD._id, amount: 100, paid: true }],
+        splitType: "exact",
+        createdAt: currentMonthDate,
+      },
+    ]);
+
     const before = await getTrustScoreForUser(userD._id.toString());
-    if (before.status !== "not_enough_data" || before.score !== null) {
-      throw new Error(`A user with no groups must not have a numerical Trust Score: ${JSON.stringify(before)}`);
+    if (before.status !== "ready" || !Number.isFinite(before.score)) {
+      throw new Error(`Test member must have an eligible score before leaving their only group: ${JSON.stringify(before)}`);
     }
+
+    const updatedGroup = await Group.findOneAndUpdate(
+      { _id: lastGroup._id, "members.user": userD._id },
+      { $pull: { members: { user: userD._id } } },
+      { new: true },
+    );
+    if (!updatedGroup || updatedGroup.members.some((member) => member.user.toString() === userD._id.toString())) {
+      throw new Error("Test setup failed to remove the member from their final group");
+    }
+
     const event = {
-      eventId: `member_removed:last-group:${userD._id}`,
-      reason: "You left your last group",
+      eventId: `member_removed:${lastGroup._id}:${userD._id}:${updatedGroup.updatedAt?.getTime?.() || Date.now()}`,
+      reason: `You left the group "${lastGroup.name}"`,
     };
     const first = await recordTrustScoreSnapshot(userD._id, event);
+    const after = await getTrustScoreForUser(userD._id.toString());
     const retry = await recordTrustScoreSnapshot(userD._id, event);
     const entries = await ScoreHistory.find({
       user: userD._id,
       eventType: "score_signal",
       eventId: event.eventId,
     }).lean();
+
     if (
+      after.status !== "not_enough_data" ||
+      after.score !== null ||
       first?.eventType !== "score_signal" ||
       first.score !== null ||
       !first.reason.includes("no longer a member of any group") ||
       retry?._id?.toString() !== first._id.toString() ||
       entries.length !== 1
     ) {
-      throw new Error(`A last-group membership change must be a single non-numeric signal: ${JSON.stringify({ first, retry, entries })}`);
+      throw new Error(`Leaving the final group must replace the numeric score with one idempotent N/A signal: ${JSON.stringify({ before, after, first, retry, entries })}`);
     }
-    console.log("  PASS: Last-group removal is recorded once without inventing a numeric score");
+    console.log("  PASS: A previously eligible member becomes N/A after leaving their final group, with one idempotent signal");
   }
 
   // TEST 1B: New members can see real penalties before their numerical score unlocks.
@@ -647,7 +699,7 @@ async function runTrustScore2Tests() {
   await SettlementSchedule.deleteMany({ group: testGroup._id });
   await Expense.deleteMany({ group: testGroup._id });
   await ScoreHistory.deleteMany({ user: { $in: [userA._id, userB._id, userC._id, userD._id] } });
-  await Group.findByIdAndDelete(testGroup._id);
+  await Group.deleteMany({ _id: { $in: [testGroup._id, ...(await Group.find({ name: `Last Group Trust Test ${timestamp}` }).distinct("_id"))] } });
   await User.deleteMany({ _id: { $in: [userA._id, userB._id, userC._id, userD._id] } });
   await mongoose.disconnect();
 
