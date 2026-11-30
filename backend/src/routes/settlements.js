@@ -114,6 +114,20 @@ const router = express.Router();
 
 router.use(protect, requireVerified);
 
+export async function recordScheduleAcceptanceTrustScore(schedule) {
+  const payerId = schedule?.from?._id?.toString?.() || schedule?.from?.toString?.();
+  const scheduleId = schedule?._id?.toString?.();
+  if (!payerId || !scheduleId) return null;
+
+  return recordTrustScoreSnapshot(payerId, {
+    eventId: `schedule_accepted:${scheduleId}`,
+    reason: "Your repayment schedule was accepted by the receiver",
+  }).catch((scoreError) => {
+    console.warn("Schedule-acceptance Trust Score update failed:", scoreError);
+    return null;
+  });
+}
+
 export async function autoExpirePendingSettlements(groupId = null) {
   try {
     const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1204,6 +1218,9 @@ router.post("/schedule/:scheduleId/respond", async (req, res) => {
     }
 
     clearInsightCaches([schedule.from?._id?.toString?.() || schedule.from?.toString?.(), schedule.to?._id?.toString?.() || schedule.to?.toString?.()]);
+    if (action === "accept") {
+      await recordScheduleAcceptanceTrustScore(schedule);
+    }
     safeEmitSchedule(schedule, action === "accept" ? "schedule_accepted" : "schedule_rejected");
     await ActivityLog.create({
       group: schedule.group, actor: req.user.id,
