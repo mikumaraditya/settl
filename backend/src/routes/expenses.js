@@ -11,7 +11,7 @@ import ActivityLog from '../models/ActivityLog.js';
 import protect from '../middleware/auth.js';
 import requireVerified from '../middleware/requireVerified.js';
 import { getIO } from '../socket.js';
-import { clearInsightCaches } from './insights.js';
+import { clearInsightCaches, recordTrustScoreSnapshots, recordTrustScoreSnapshot } from './insights.js';
 import { reserveGroupMutation, releaseGroupMutation } from '../utils/groupMutation.js';
 
 const router = express.Router();
@@ -392,9 +392,15 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
     }
 
     try {
-      clearInsightCaches([paidBy, ...finalSplits.map(split => split.user)]);
+      const affectedUsers = [paidBy, ...finalSplits.map(split => split.user)];
+      clearInsightCaches(affectedUsers);
+      await recordTrustScoreSnapshots(
+        affectedUsers,
+        `expense_added:${expense._id}`,
+        "A shared expense was added to your group activity"
+      );
     } catch (cacheError) {
-      console.warn("Expense insight cache could not be cleared:", cacheError);
+      console.warn("Expense Trust Score update could not be completed:", cacheError);
     }
 
     await releaseGroupMutation(reservedGroupId, reservedMutationToken);
@@ -446,6 +452,15 @@ router.patch("/:expenseId/splits/:splitUserId/acknowledge", async (req, res) => 
       await expense.save();
     }
     clearInsightCaches([expense.paidBy, ...expense.splits.map(item => item.user)]);
+    try {
+      await recordTrustScoreSnapshot(
+        expense.paidBy,
+        `expense_acknowledged:${expense._id}:${req.user.id}`,
+        "A group member acknowledged their share of an upfront expense"
+      );
+    } catch (scoreError) {
+      console.warn("Upfront contribution Trust Score update could not be completed:", scoreError);
+    }
     const updated = await Expense.findById(expenseId)
       .populate("paidBy", "name email")
       .populate("splits.user", "name email upiId");
@@ -697,13 +712,19 @@ router.put("/:id", async (req, res) => {
     }
 
     try {
-      clearInsightCaches([
+      const affectedUsers = [
         updatedExpense.paidBy?._id || updatedExpense.paidBy,
         ...expense.splits.map((split) => split.user),
         ...updatedExpense.splits.map((split) => split.user?._id || split.user),
-      ]);
+      ];
+      clearInsightCaches(affectedUsers);
+      await recordTrustScoreSnapshots(
+        affectedUsers,
+        `expense_updated:${updatedExpense._id}:${new Date(updatedExpense.updatedAt).getTime()}`,
+        "A shared expense amount or split was updated"
+      );
     } catch (cacheError) {
-      console.warn("Expense update cache could not be cleared:", cacheError);
+      console.warn("Expense update Trust Score update could not be completed:", cacheError);
     }
 
     await releaseGroupMutation(reservedGroupId, reservedMutationToken);
@@ -815,9 +836,15 @@ router.delete("/:id", async (req, res) => {
     }
 
     try {
-      clearInsightCaches([deletedExpense.paidBy, ...deletedExpense.splits.map(split => split.user)]);
+      const affectedUsers = [deletedExpense.paidBy, ...deletedExpense.splits.map(split => split.user)];
+      clearInsightCaches(affectedUsers);
+      await recordTrustScoreSnapshots(
+        affectedUsers,
+        `expense_deleted:${deletedExpense._id}`,
+        "A shared expense was removed from your group activity"
+      );
     } catch (cacheError) {
-      console.warn("Expense deletion cache could not be cleared:", cacheError);
+      console.warn("Expense deletion Trust Score update could not be completed:", cacheError);
     }
 
     await releaseGroupMutation(reservedGroupId, reservedMutationToken);
