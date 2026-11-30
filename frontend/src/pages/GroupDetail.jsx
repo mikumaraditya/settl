@@ -2334,17 +2334,19 @@ export default function GroupDetail() {
                               }
                             })()}
                           </div>
-                          {scoreData?.status === "ready" && scoreData.deductions?.length > 0 && (
+                          {(scoreData?.status === "ready" || scoreData?.status === "new") && scoreData.deductions?.length > 0 && (
                             <p
                               className="mt-1 text-[9px] font-semibold text-rose-400 leading-snug"
                               title={scoreData.deductions.map((item) => `${item.label}: -${item.points} pts. ${item.description}`).join("\n")}
                             >
+                              {scoreData.status === "new" ? "Pending penalty: " : "Penalty: "}
                               −{scoreData.deductions.reduce((total, item) => total + item.points, 0)} pts · {scoreData.deductions.map((item) => item.label).join(", ")}
                             </p>
                           )}
-                          {scoreData?.status === "ready" && scoreData.bonuses?.length > 0 && (
+                          {(scoreData?.status === "ready" || scoreData?.status === "new") && scoreData.bonuses?.length > 0 && (
                             <p className="mt-1 text-[9px] font-semibold text-emerald-400 leading-snug">
-                              +{scoreData.bonuses.reduce((total, item) => total + item.points, 0)} bonus points · {scoreData.bonuses.map((item) => item.label).join(", ")}
+                              {scoreData.status === "new" ? "Pending bonus: " : "Bonus: "}
+                              +{scoreData.bonuses.reduce((total, item) => total + item.points, 0)} pts · {scoreData.bonuses.map((item) => item.label).join(", ")}
                             </p>
                           )}
                         </div>
