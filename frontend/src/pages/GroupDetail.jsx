@@ -806,6 +806,7 @@ export default function GroupDetail() {
     try {
       const { data } = await axios.post(`/groups/${id}/members`, { email })
       setGroup(data)
+      await fetchMemberScores(data.members)
       setMemberEmail('')
       setShowAddMember(false)
       if (activityFetched) await fetchActivity()
@@ -883,6 +884,7 @@ export default function GroupDetail() {
     try {
       const { data } = await axios.delete(`/groups/${id}/members/${memberId}`)
       setGroup(data)
+      await fetchMemberScores(data.members)
       setMemberToRemove(null)
       if (activityFetched) await fetchActivity()
     } catch (err) {
