@@ -389,10 +389,7 @@ export default function GroupDetail() {
       .map((member) => member.user?._id)
       .filter(Boolean)
       .map(String))];
-    if (memberIds.length === 0) {
-      setMemberScores({});
-      return;
-    }
+    if (memberIds.length === 0) return;
 
     const results = await Promise.all(memberIds.map(async (id) => {
       try {
@@ -416,7 +413,10 @@ export default function GroupDetail() {
   }, [group?.members]);
 
   const memberScoreRefreshRef = useRef(fetchMemberScores);
-  memberScoreRefreshRef.current = fetchMemberScores;
+
+  useEffect(() => {
+    memberScoreRefreshRef.current = fetchMemberScores;
+  }, [fetchMemberScores]);
 
   useEffect(() => {
     void fetchMemberScores();
