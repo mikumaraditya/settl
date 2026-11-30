@@ -9,7 +9,7 @@ import Settlement from "../models/Settlement.js";
 import SettlementSchedule from "../models/SettlementSchedule.js";
 import protect from "../middleware/auth.js";
 import requireVerified from "../middleware/requireVerified.js";
-import { computeMentorReport, computeWhatIfProjection, getIsoWeekKey } from "../utils/financialMentor.js";
+import { computeWhatIfProjection, getIsoWeekKey } from "../utils/financialMentor.js";
 import { getUserFinancialSummary } from "../services/mentorTools.js";
 import {
   getOverdueRepaymentSchedules,
@@ -449,19 +449,37 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       createdAt: h.createdAt,
     }));
     const personalExpenses = expenses.map((expense) => {
-      const share = expense.splits.find((split) => split.user.toString() === req.user.id);
+      const share = (expense.splits || []).find((split) => split.user?.toString?.() === req.user.id);
       return {
         ...expense,
         personalShare: Number(share?.amount || 0),
         isPaidByUser: expense.paidBy ? expense.paidBy.toString() === req.user.id : false,
         groupName: groupNames.get(expense.group.toString()) || "a group"
       };
-    }).filter((expense) => expense.personalShare > 0 || expense.isPaidByUser);
+    }).filter((expense) =>
+      (expense.personalShare > 0 || expense.isPaidByUser) &&
+      expense.createdAt &&
+      !Number.isNaN(new Date(expense.createdAt).getTime()),
+    );
 
-    const activeMonths = new Set(personalExpenses.map((expense) => expense.createdAt.toISOString().slice(0, 7)));
-    const report = computeMentorReport(settlements, personalExpenses, rejectionEvents, overdueSchedules);
-    const adjustments = getTrustScoreAdjustments(report);
-    if (personalExpenses.length < 3 || activeMonths.size < 2) {
+    const activeMonths = new Set(personalExpenses.map((expense) => new Date(expense.createdAt).toISOString().slice(0, 7)));
+    // The full mentor report and all score surfaces consume the same canonical
+    // result. Local expense/settlement queries below are only for explanatory
+    // observations, commitments, and projections.
+    const trustScore = await getTrustScoreForUser(req.user.id);
+    const report = {
+      score: trustScore.score,
+      scoreBand: trustScore.scoreBand,
+      scoreBandSummary: trustScore.scoreBandSummary,
+      signalBreakdown: trustScore.signalBreakdown || [],
+      signals: trustScore.signals || {},
+      primaryFocus: trustScore.primaryFocus,
+    };
+    const adjustments = {
+      deductions: trustScore.deductions || [],
+      bonuses: trustScore.bonuses || [],
+    };
+    if (trustScore.status === "new") {
       const data = {
         status: "new",
         score: null,
