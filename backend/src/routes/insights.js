@@ -241,7 +241,12 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
     eventType: "score_adjustment",
     eventId: stableEventId,
   }).lean();
-  if (existing) return existing;
+  if (existing) {
+    // A retry may land on a different application instance with its own
+    // process-local caches. Invalidate locally even though the ledger row exists.
+    clearInsightCaches([userKey]);
+    return existing;
+  }
 
   const snapshot = await getTrustScoreForUser(userKey);
   if (snapshot.status !== "ready" || !Number.isFinite(snapshot.score)) return null;
@@ -255,7 +260,7 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
     : delta < 0
       ? `Trust Score decreased by ${Math.abs(delta)} point${delta === -1 ? "" : "s"}`
       : "Trust Score unchanged";
-  const entryReason = [reason?.trim(), changeText].filter(Boolean).join(" — ");
+  const entryReason = [typeof reason === "string" ? reason.trim() : "", changeText].filter(Boolean).join(" — ");
 
   try {
     const entry = await ScoreHistory.create({
