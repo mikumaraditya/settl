@@ -128,12 +128,14 @@ export async function getTrustScoreForUser(userId) {
         groupName: groups.find((group) => group._id.toString() === expense.group.toString())?.name || "a group",
       };
     })
-    .filter((expense) => expense.personalShare > 0 || expense.isPaidByUser);
+    .filter((expense) =>
+      (expense.personalShare > 0 || expense.isPaidByUser) &&
+      expense.createdAt &&
+      !Number.isNaN(new Date(expense.createdAt).getTime()),
+    );
 
   const activeMonths = new Set(
-    personalExpenses
-      .filter((expense) => expense.createdAt && !Number.isNaN(new Date(expense.createdAt).getTime()))
-      .map((expense) => new Date(expense.createdAt).toISOString().slice(0, 7)),
+    personalExpenses.map((expense) => new Date(expense.createdAt).toISOString().slice(0, 7)),
   );
   const report = computeMentorReport(
     settlements,
