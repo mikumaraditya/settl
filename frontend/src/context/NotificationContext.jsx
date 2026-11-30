@@ -315,6 +315,7 @@ export function NotificationProvider({ children }) {
 
   const clearAll = () => {
     setNotifications([])
+    setServerUnreadCount(0)
     if (notificationUserId) {
       localStorage.removeItem(storageKeyFor(notificationUserId))
       axios.delete('/notifications').catch(() => {})
