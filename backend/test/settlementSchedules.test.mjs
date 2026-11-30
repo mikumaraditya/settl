@@ -1359,26 +1359,35 @@ test("overdue accepted schedules notify both participants once and cannot be can
       "Day-4 reminders must be idempotent across repeated scans",
     );
 
-    // Simulate a worker outage on Day 11; scanning on Day 12 should catch up.
-    const day12 = new Date(`${addDaysDateOnly(today, 8)}T15:00:00.000Z`);
-    await processSettlementScheduleReminders({ now: day12 });
+    // Simulate a separate schedule whose Day-4 reminder was missed.
+    const day6 = new Date(`${addDaysDateOnly(today, 2)}T15:00:00.000Z`);
+    const missedDay4Schedule = await SettlementSchedule.create({
+      group: overdueGroup._id,
+      from: userB._id,
+      to: userA._id,
+      amount: 80,
+      dueDate: new Date(`${addDaysDateOnly(today, -2)}T12:00:00.000Z`),
+      timeZone: "UTC",
+      status: "accepted",
+      active: true,
+    });
+    await processSettlementScheduleReminders({ now: day6 });
+    const catchupRows = await Notification.find({
+      schedule: missedDay4Schedule._id,
+      reminderStage: "overdue",
+    }).lean();
+    assert.equal(catchupRows.length, 2, "Day-6 catch-up should create the missed Day-4 reminders");
     assert.equal(
-      await Notification.countDocuments({ schedule: schedule._id, reminderStage: "overdue" }),
-      4,
-      "weekly overdue reminders should catch up after a missed Day-11 scan",
-    );
-    const weeklyRows = await Notification.find({ schedule: schedule._id, reminderStage: "overdue" }).lean();
-    assert.equal(
-      weeklyRows.filter(item => item.dedupeKey.includes("weekly-1")).length,
-      2,
-      "the catch-up scan should use the same stable weekly dedupe bucket",
+      catchupRows.every(item => item.dedupeKey.includes("day4")),
+      true,
+      "the catch-up scan should use the stable Day-4 dedupe key",
     );
 
-    await processSettlementScheduleReminders({ now: day12 });
+    await processSettlementScheduleReminders({ now: day6 });
     assert.equal(
-      await Notification.countDocuments({ schedule: schedule._id, reminderStage: "overdue" }),
-      4,
-      "weekly reminders must remain idempotent on repeated scans",
+      await Notification.countDocuments({ schedule: missedDay4Schedule._id, reminderStage: "overdue" }),
+      2,
+      "catch-up reminders must remain idempotent across repeated scans",
     );
   } finally {
     await Promise.all([
