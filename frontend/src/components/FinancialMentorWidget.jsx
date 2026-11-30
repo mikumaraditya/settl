@@ -232,7 +232,9 @@ export default function FinancialMentorWidget() {
   useEffect(() => {
     if (!isOpen || activeTab !== 'report') return;
     if (!hasFetched || lastFetchedScoreVersionRef.current !== trustScoreVersion) {
-      void fetchMentor(trustScoreVersion > 0);
+      // Trust Score reads must not rely on a process-local mentor cache: an
+      // update may have been written by another backend instance.
+      void fetchMentor(true);
     }
   }, [isOpen, activeTab, hasFetched, trustScoreVersion, fetchMentor]);
 
@@ -501,6 +503,28 @@ export default function FinancialMentorWidget() {
                       </div>
                     )}
                   </div>
+                  {(mentor?.deductions?.length > 0 || mentor?.bonuses?.length > 0) && (
+                    <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-3.5 flex flex-col gap-2">
+                      <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                        Adjustments being tracked
+                      </p>
+                      {mentor?.deductions?.map((item) => (
+                        <div key={item.key} className="flex items-start justify-between gap-3 text-xs">
+                          <span className="text-slate-600 dark:text-slate-300">{item.label}</span>
+                          <span className="shrink-0 font-extrabold text-rose-500">−{item.points} pts</span>
+                        </div>
+                      ))}
+                      {mentor?.bonuses?.map((item) => (
+                        <div key={item.key} className="flex items-start justify-between gap-3 text-xs">
+                          <span className="text-slate-600 dark:text-slate-300">{item.label}</span>
+                          <span className="shrink-0 font-extrabold text-emerald-500">+{item.points} pts</span>
+                        </div>
+                      ))}
+                      <p className="text-[10px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        These adjustments are tracked now and will be included when your Trust Score unlocks.
+                      </p>
+                    </div>
+                  )}
                 </div>
               ) : (
                 /* Eligible Score View */
