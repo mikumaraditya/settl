@@ -1,4 +1,5 @@
 import Notification from "../models/Notification.js";
+import Settlement from "../models/Settlement.js";
 import SettlementSchedule from "../models/SettlementSchedule.js";
 import { recordTrustScoreSnapshot } from "../routes/insights.js";
 import { getIO } from "../socket.js";
@@ -31,6 +32,41 @@ const getDateInTimeZone = (timeZone, now) => {
 const formatAmount = (amount) =>
   Number(amount).toLocaleString("en-IN", { maximumFractionDigits: 2 });
 
+/**
+ * Pending repayments gradually lose repayment-reliability credit after the
+ * 3-day neutral window. Record one idempotent checkpoint per aging day so the
+ * ledger reflects time-based changes even when nobody opens Finn's report.
+ */
+export async function processPendingSettlementTrustScoreStages({ now = new Date() } = {}) {
+  const latestDateToScan = new Date(now.getTime() - 3 * 86400000);
+  const earliestDateToScan = new Date(now.getTime() - 16 * 86400000);
+  const settlements = await Settlement.find({
+    status: { $in: ["pending", "expired"] },
+    createdAt: { $lte: latestDateToScan, $gte: earliestDateToScan },
+  })
+    .select("_id from createdAt")
+    .limit(1000)
+    .lean();
+
+  let checkpointCount = 0;
+  for (const settlement of settlements) {
+    const ageDays = Math.max(0, (now.getTime() - new Date(settlement.createdAt).getTime()) / 86400000);
+    if (ageDays < 3 || !settlement.from) continue;
+    const completedAgeDay = Math.floor(ageDays);
+    const stage = completedAgeDay >= 15 ? "day-15-plus" : `day-${completedAgeDay}`;
+    const entry = await recordTrustScoreSnapshot(settlement.from, {
+      eventId: `settlement_staleness:${settlement._id}:${stage}`,
+      reason: `Your repayment request has remained unconfirmed for ${Math.floor(ageDays)} days`,
+      createdAt: now,
+    }).catch((scoreError) => {
+      console.warn("Pending-settlement Trust Score checkpoint failed:", scoreError.message);
+      return null;
+    });
+    if (entry) checkpointCount += 1;
+  }
+  return checkpointCount;
+}
+
 const emitCreated = (userId, notification) => {
   try {
     getIO().to(`user:${userId}`).emit("notification_created", {
@@ -53,6 +89,7 @@ const emitCreated = (userId, notification) => {
 };
 
 export async function processSettlementScheduleReminders({ now = new Date() } = {}) {
+  await processPendingSettlementTrustScoreStages({ now });
   const schedules = await SettlementSchedule.find({
     status: "accepted",
     active: true,
