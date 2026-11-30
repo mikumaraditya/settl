@@ -12,6 +12,7 @@ import SettlementSchedule from "../src/models/SettlementSchedule.js";
 import { computeMentorReport, getIsoWeekKey, calculateUpfrontContributionBonus } from "../src/utils/financialMentor.js";
 import { getTrustScoreForUser, getOverdueRepaymentSchedules, recordTrustScoreSnapshot } from "../src/routes/insights.js";
 import { calculateOverduePenaltyPoints } from "../src/utils/financialMentor.js";
+import { processPendingSettlementTrustScoreStages } from "../src/services/settlementReminderWorker.js";
 
 async function runTrustScore2Tests() {
   const { testUri, testDbName } = getTestDbConfig();
@@ -407,6 +408,36 @@ async function runTrustScore2Tests() {
     console.log("  ✅ PASS: Once payment is marked sent, the deadline deduction is lifted while receiver confirmation is pending");
   } else {
     throw new Error(`Payment awaiting receiver confirmation must not remain overdue: ${JSON.stringify(paymentPendingScore)}`);
+  }
+
+  // TEST 7: Pending repayments create daily checkpoints as their reliability credit decays.
+  console.log("\n[TEST 7] Time-based pending repayment score decay");
+  {
+    const now = new Date();
+    const pendingDate = new Date(now.getTime() - 4 * 86400000 - 60 * 1000);
+    const pendingSettlement = await Settlement.create({
+      group: testGroup._id,
+      from: userA._id,
+      to: userB._id,
+      amount: 50,
+      status: "pending",
+      createdAt: pendingDate,
+    });
+    const expectedEventId = `settlement_staleness:${pendingSettlement._id}:day-4`;
+
+    await processPendingSettlementTrustScoreStages({ now });
+    await processPendingSettlementTrustScoreStages({ now });
+    const checkpoints = await ScoreHistory.find({
+      user: userA._id,
+      eventType: "score_adjustment",
+      eventId: expectedEventId,
+    }).lean();
+
+    if (checkpoints.length === 1 && checkpoints[0].reason.includes("unconfirmed for 4 days")) {
+      console.log("  ✅ PASS: Unconfirmed repayments create one daily decay checkpoint, even when the worker retries");
+    } else {
+      throw new Error(`Pending repayment score decay was not idempotent: ${JSON.stringify(checkpoints)}`);
+    }
   }
 
   // TEST 6: Every financial score event is recorded once, even when retried.
