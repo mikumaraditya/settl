@@ -59,6 +59,25 @@ export function clearInsightCaches(userIds) {
 
 const round = (value) => Math.round(value * 100) / 100;
 
+const getTrustScoreAdjustments = (report) => ({
+  deductions: report.signalBreakdown
+    .filter((signal) => Number(signal.penaltyApplied) > 0)
+    .map((signal) => ({
+      key: signal.key,
+      label: signal.label,
+      points: Number(signal.penaltyApplied),
+      description: signal.description,
+    })),
+  bonuses: report.signalBreakdown
+    .filter((signal) => Number(signal.bonusApplied) > 0)
+    .map((signal) => ({
+      key: signal.key,
+      label: signal.label,
+      points: Number(signal.bonusApplied),
+      description: signal.description,
+    })),
+});
+
 const getDateInTimeZone = (timeZone, now = new Date()) => {
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -189,40 +208,29 @@ export async function getTrustScoreForUser(userId) {
     .filter((expense) => expense.personalShare > 0 || expense.isPaidByUser);
 
   const activeMonths = new Set(personalExpenses.map((expense) => expense.createdAt.toISOString().slice(0, 7)));
+  const report = computeMentorReport(settlements, personalExpenses, rejectionEvents, overdueSchedules);
+  const adjustments = getTrustScoreAdjustments(report);
   if (personalExpenses.length < 3 || activeMonths.size < 2) {
     return {
       status: "new",
-      // A trust score needs enough history to be comparable. Never rank a new
-      // member at 100 simply because we have not observed their activity yet.
+      // A numerical score still requires enough history to be comparable, but
+      // event-driven deductions and bonuses must remain visible while history builds.
       score: null,
       scoreBand: "New",
       activity: { expenses: personalExpenses.length, activeMonths: activeMonths.size, settlements: settlements.length, groups: groups.length },
+      ...adjustments,
+      overdueRepaymentCount: report.signals.overdueRepaymentCount,
+      overduePenaltyPoints: report.signals.overduePenaltyPoints,
     };
   }
 
-  const report = computeMentorReport(settlements, personalExpenses, rejectionEvents, overdueSchedules);
   return {
     status: "ready",
     score: report.score,
     scoreBand: report.scoreBand,
     scoreBandSummary: report.scoreBandSummary,
     signalBreakdown: report.signalBreakdown,
-    deductions: report.signalBreakdown
-      .filter((signal) => Number(signal.penaltyApplied) > 0)
-      .map((signal) => ({
-        key: signal.key,
-        label: signal.label,
-        points: Number(signal.penaltyApplied),
-        description: signal.description,
-      })),
-    bonuses: report.signalBreakdown
-      .filter((signal) => Number(signal.bonusApplied) > 0)
-      .map((signal) => ({
-        key: signal.key,
-        label: signal.label,
-        points: Number(signal.bonusApplied),
-        description: signal.description,
-      })),
+    ...adjustments,
     overdueRepaymentCount: report.signals.overdueRepaymentCount,
     overduePenaltyPoints: report.signals.overduePenaltyPoints,
   };
@@ -472,6 +480,8 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
     }).filter((expense) => expense.personalShare > 0 || expense.isPaidByUser);
 
     const activeMonths = new Set(personalExpenses.map((expense) => expense.createdAt.toISOString().slice(0, 7)));
+    const report = computeMentorReport(settlements, personalExpenses, rejectionEvents, overdueSchedules);
+    const adjustments = getTrustScoreAdjustments(report);
     if (personalExpenses.length < 3 || activeMonths.size < 2) {
       const data = {
         status: "new",
@@ -485,6 +495,9 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
         ],
         observations: [],
         signalBreakdown: [],
+        ...adjustments,
+        overdueRepaymentCount: report.signals.overdueRepaymentCount,
+        overduePenaltyPoints: report.signals.overduePenaltyPoints,
         activity: {
           expenses: personalExpenses.length,
           activeMonths: activeMonths.size,
@@ -501,9 +514,6 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       mentorCache.set(req.user.id, { data, expiresAt: Date.now() + MENTOR_CACHE_TTL_MS });
       return res.json(data);
     }
-
-    // Call computeMentorReport utility
-    const report = computeMentorReport(settlements, personalExpenses, rejectionEvents, overdueSchedules);
 
     const totalPersonalShare = personalExpenses.reduce((sum, e) => sum + e.personalShare, 0);
     const totalFrontedAmount = personalExpenses.filter(e => e.isPaidByUser).reduce((sum, e) => sum + e.amount, 0);
