@@ -43,7 +43,10 @@ export async function processPendingSettlementTrustScoreStages({ now = new Date(
     status: { $in: ["pending", "expired"] },
     createdAt: { $lte: latestDateToScan },
   })
-    .sort({ createdAt: -1 })
+    // Always process the oldest unresolved repayments first. A newest-first
+    // capped scan could repeatedly select the same 1,000 recent rows and starve
+    // older overdue requests from receiving their required ledger checkpoints.
+    .sort({ createdAt: 1, _id: 1 })
     .select("_id from createdAt")
     .limit(1000)
     .lean();
