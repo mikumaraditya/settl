@@ -206,7 +206,7 @@ A user does not receive a numerical score immediately upon signing up. To preven
 1. **At least 3 involved expenses** (`splits.user === userId` or `paidBy === userId` with share > 0).
 2. **Activity spanning at least 2 distinct calendar months**.
 
-If a user has not met these thresholds, the backend returns `status: "new"` with `score: null` and `scoreBand: "New"`. The UI renders a transparent progress card showing exact remaining requirements (e.g., *1/3 expenses, 1/2 active months*).
+If a user has not met these thresholds, the backend returns `status: "new"` with `score: null` and `scoreBand: "New"`. The UI renders a transparent progress card showing exact remaining requirements (e.g., *1/3 expenses, 1/2 active months*). A numerical score is not displayed early, but already-earned deductions (such as disputed repayments or overdue accepted schedules) and eligible upfront bonuses remain visible as **pending adjustments** until enough history exists.
 
 ### Scoring Dimensions and Current Weights
 
@@ -247,12 +247,14 @@ where $R_{\text{weighted}}$ is the recency-weighted count of rejected payment at
 - **At Risk (0–39)**: Unresolved debts, high staleness, or receiver-disputed payment attempts.
 - **New (null)**: Insufficient history to calculate a fair score.
 
-### Explanation of the "Confirmed on Time" Metric
-The observation text *“X% of your payments were confirmed on time”* displayed in the UI is calculated in [`backend/src/routes/insights.js`](backend/src/routes/insights.js) as:
-$$\text{onTimePercent} = \text{round}\left(\frac{\text{Confirmed Settlements Count}}{\text{Total Settlements Initiated}} \times 100\right)$$
-- **Denominator**: All settlements initiated by the user (`from: userId`) within the user's shared groups.
-- **Numerator**: The subset of those settlements that have been confirmed by the receiving party (`status === "confirmed"`).
-- **Important Distinction**: This metric represents **peer confirmation** within the Settl application (a peer verifying that they received funds). It is **not** an independently verified bank statement audit of wire transfer execution times.
+### Explanation of the Receiver-Confirmation Metric
+The observation text *“X% of your repayment requests were confirmed by the receiver”* uses the same eligible settlement population as the reliability calculation:
+$$
+\\text{confirmationRate} = \\text{round}\\left(\\frac{\\text{Receiver-Confirmed Settlements}}{\\text{Eligible Settlements Initiated}} \\times 100\\right)
+$$
+- **Denominator**: Repayment requests initiated by the user (`from: userId`), excluding requests cancelled by the payer and requests rejected by the receiver.
+- **Numerator**: Eligible requests confirmed by the receiver (`status === "confirmed"`).
+- **Important Distinction**: This is **peer confirmation** within Settl. It is not bank verification of transfer execution or proof that a bank statement was audited.
 
 ### Score History & Idempotent Ledger
 - **Model**: `ScoreHistory` records the score, point delta, human-readable reason, stable event ID, event type, and timestamp.
@@ -260,17 +262,22 @@ $$\text{onTimePercent} = \text{round}\left(\frac{\text{Confirmed Settlements Cou
 - **Idempotency**: Each financial event and each time-based penalty stage has a stable event ID protected by a unique database index. Retries return the existing checkpoint instead of duplicating it. Weekly snapshots are also unique by ISO week.
 - **Score Trend**: The API exposes the latest recorded event delta as `scoreTrend`, with `previousScore` and `daysAgo`, instead of showing a misleading zero after an event checkpoint.
 
+### Trust Score API & Group Visibility
+- `GET /api/insights/trust-score/:userId` returns the canonical score, eligibility state, deductions, bonuses, overdue counts, and scoring factors. Use `?bypassCache=true` to force a fresh calculation.
+- `GET /api/insights/trust-score/group/:groupId` returns all members' score states in one membership-authorized request, including pending adjustments for members still building their history.
+- Access to another member's score requires current shared-group membership. Finn, the group leaderboard, and the individual score API use the same deterministic calculation service.
+
 ### Trust Score Tab Features
 The Trust Score tab in [FinancialMentorWidget.jsx](frontend/src/components/FinancialMentorWidget.jsx) provides:
-1. **Circular Gauge & Status Badge**: Displays prominent $X/100$ score with color-coded band (violet/emerald/amber/rose).
-2. **Trend Pill**: Shows point change since the last valid update (e.g. `+4 pts`).
-3. **Quick Action Prompts**: "Explain Score", "Settle Guide", and "Score Ledger" buttons that populate prompt queries into Finn chat.
-4. **Sub-Tabs**:
-   - **Factors**: Progress bars and weights for the 4 scoring factors.
-   - **Commitments**: Active pending debts with counterparty, group, amount, genuine due dates, and overdue badges.
+1. **Circular Gauge & Status Badge**: Displays the $X/100$ score with a color-coded band (violet/emerald/amber/rose), only after eligibility is reached.
+2. **Building-History State**: Shows remaining activity requirements and any pending deductions or bonuses before a numerical score is unlocked.
+3. **Trend Pill**: Shows point change since the last valid update (e.g. `+4 pts`).
+4. **Quick Action Prompts**: "Explain Score", "Settle Guide", and "Score Ledger" buttons that populate prompt queries into Finn chat.
+5. **Sub-Tabs**:
+   - **Factors**: Progress bars and weights for qualifying scoring dimensions, plus clearly itemized deductions and bonuses.
+   - **Commitments**: Active pending debts with counterparty, group, amount, due dates, and overdue badges.
    - **History**: Audit ledger timeline of recent score events with points gained or lost.
-5. **Next Milestone Checklist**: Practical action item to improve or maintain the score based on real data.
-
+6. **Next Milestone Checklist**: Practical action items to improve or maintain the score based on real data.
 ---
 
 ## Finn AI Financial Mentor
