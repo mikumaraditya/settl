@@ -250,7 +250,7 @@ where $R_{\text{weighted}}$ is the recency-weighted count of rejected payment at
 ### Explanation of the Receiver-Confirmation Metric
 The observation text *“X% of your repayment requests were confirmed by the receiver”* uses the same eligible settlement population as the reliability calculation:
 $$
-\\text{confirmationRate} = \\text{round}\\left(\\frac{\\text{Receiver-Confirmed Settlements}}{\\text{Eligible Settlements Initiated}} \\times 100\\right)
+\text{confirmationRate} = \text{round}\left(\frac{\text{Receiver-Confirmed Settlements}}{\text{Eligible Settlements Initiated}} \times 100\right)
 $$
 - **Denominator**: Repayment requests initiated by the user (`from: userId`), excluding requests cancelled by the payer and requests rejected by the receiver.
 - **Numerator**: Eligible requests confirmed by the receiver (`status === "confirmed"`).
