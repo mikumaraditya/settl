@@ -146,10 +146,11 @@ async function runTrustScore2Tests() {
   const timestamp = Date.now();
   const userA = await User.create({ name: "TrustUserA", email: `trust_a_${timestamp}@test.com`, password: "password123", isEmailVerified: true });
   const userB = await User.create({ name: "TrustUserB", email: `trust_b_${timestamp}@test.com`, password: "password123", isEmailVerified: true });
+  const userC = await User.create({ name: "TrustUserC", email: `trust_c_${timestamp}@test.com`, password: "password123", isEmailVerified: true });
 
   const testGroup = await Group.create({
     name: `Trust Test Group ${timestamp}`,
-    members: [{ user: userA._id }, { user: userB._id }],
+    members: [{ user: userA._id }, { user: userB._id }, { user: userC._id }],
     createdBy: userA._id,
   });
 
@@ -177,6 +178,33 @@ async function runTrustScore2Tests() {
     } else {
       console.error("  ❌ FAIL: Activity metrics not present or inaccurate:", res.activity);
     }
+  }
+
+  // TEST 1B: New members can see real penalties before their numerical score unlocks.
+  console.log("\\n[TEST 1B] Visible Trust Score adjustments before eligibility");
+  {
+    await SettlementSchedule.create({
+      group: testGroup._id,
+      from: userC._id,
+      to: userB._id,
+      amount: 100,
+      dueDate: new Date(Date.now() - 4 * 86400000),
+      timeZone: "UTC",
+      status: "accepted",
+      active: true,
+    });
+    const res = await getTrustScoreForUser(userC._id.toString());
+    const overdueDeduction = res.deductions?.find((item) => item.key === "overdueRepayments");
+    if (
+      res.status !== "new" ||
+      res.score !== null ||
+      !overdueDeduction ||
+      overdueDeduction.points !== 3 ||
+      res.overdueRepaymentCount !== 1
+    ) {
+      throw new Error(`A new member's overdue deduction must remain visible without unlocking a numerical score: ${JSON.stringify(res)}`);
+    }
+    console.log("  PASS: Numerical score remains locked, while the 4-day overdue deduction is visible as a pending adjustment");
   }
 
   // TEST 2: Cancelled settlement does NOT drag down followThrough
@@ -489,7 +517,7 @@ async function runTrustScore2Tests() {
   await Expense.deleteMany({ group: testGroup._id });
   await ScoreHistory.deleteMany({ user: { $in: [userA._id, userB._id] } });
   await Group.findByIdAndDelete(testGroup._id);
-  await User.deleteMany({ _id: { $in: [userA._id, userB._id] } });
+  await User.deleteMany({ _id: { $in: [userA._id, userB._id, userC._id] } });
   await mongoose.disconnect();
 
   console.log("==================================================");
