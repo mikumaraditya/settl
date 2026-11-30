@@ -14,6 +14,7 @@ import { getTrustScoreForUser, getOverdueRepaymentSchedules, recordTrustScoreSna
 import { calculateOverduePenaltyPoints } from "../src/utils/financialMentor.js";
 import { processPendingSettlementTrustScoreStages } from "../src/services/settlementReminderWorker.js";
 import { MENTOR_TOOLS_REGISTRY } from "../src/services/mentorTools.js";
+import { recordScheduleAcceptanceTrustScore } from "../src/routes/settlements.js";
 
 async function runTrustScore2Tests() {
   const { testUri, testDbName } = getTestDbConfig();
@@ -498,6 +499,56 @@ async function runTrustScore2Tests() {
     console.log("  ✅ PASS: Once payment is marked sent, the deadline deduction is lifted while receiver confirmation is pending");
   } else {
     throw new Error(`Payment awaiting receiver confirmation must not remain overdue: ${JSON.stringify(paymentPendingScore)}`);
+  }
+
+  // TEST 5B: Accepting an already-overdue schedule immediately checkpoints and broadcasts its deduction.
+  console.log("\\n[TEST 5B] Immediate Trust Score update when an overdue schedule is accepted");
+  {
+    const proposedSchedule = await SettlementSchedule.create({
+      group: testGroup._id,
+      from: userA._id,
+      to: userB._id,
+      amount: 75,
+      dueDate: new Date(scoreNow.getTime() - 2 * 864e5),
+      timeZone: "UTC",
+      status: "proposed",
+      active: true,
+    });
+    const beforeAcceptance = await getTrustScoreForUser(userA._id.toString());
+    if (beforeAcceptance.status !== "ready" || beforeAcceptance.score !== baselineScore.score) {
+      throw new Error("A proposed repayment schedule must not deduct Trust Score before acceptance");
+    }
+
+    const acceptedSchedule = await SettlementSchedule.findOneAndUpdate(
+      { _id: proposedSchedule._id, status: "proposed", active: true },
+      { $set: { status: "accepted", respondedAt: new Date() } },
+      { new: true },
+    );
+    const checkpoint = await recordScheduleAcceptanceTrustScore(acceptedSchedule);
+    const afterAcceptance = await getTrustScoreForUser(userA._id.toString());
+    const eventId = `schedule_accepted:${proposedSchedule._id}`;
+    const historyEntries = await ScoreHistory.find({
+      user: userA._id,
+      eventType: "score_adjustment",
+      eventId,
+    }).lean();
+
+    if (
+      checkpoint?.eventId !== eventId ||
+      afterAcceptance.overdueRepaymentCount !== 1 ||
+      afterAcceptance.overduePenaltyPoints !== 2 ||
+      afterAcceptance.score !== Math.max(0, baselineScore.score - 2) ||
+      historyEntries.length !== 1
+    ) {
+      throw new Error(`Accepting an overdue schedule must immediately apply and checkpoint its deduction: ${JSON.stringify({ checkpoint, afterAcceptance, historyEntries })}`);
+    }
+
+    const retryCheckpoint = await recordScheduleAcceptanceTrustScore(acceptedSchedule);
+    const retryEntries = await ScoreHistory.find({ user: userA._id, eventType: "score_adjustment", eventId }).lean();
+    if (retryCheckpoint?._id?.toString() !== checkpoint._id.toString() || retryEntries.length !== 1) {
+      throw new Error("Schedule-acceptance Trust Score checkpoint must be idempotent");
+    }
+    console.log("  PASS: Acceptance immediately records the overdue deduction and retries do not duplicate the history entry");
   }
 
   // TEST 6: Pending repayments create daily checkpoints as their reliability credit decays.
