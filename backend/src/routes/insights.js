@@ -151,8 +151,9 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
   }).lean();
   if (existing) {
     // A retry may land on a different application instance with its own
-    // process-local caches. Invalidate locally even though the ledger row exists.
-    clearInsightCaches([userKey]);
+    // process-local caches. Invalidate locally and rebroadcast so connected
+    // surfaces still refresh even when another worker stored the ledger row.
+    await broadcastTrustScoreUpdated(userKey);
     return existing;
   }
 
