@@ -117,20 +117,40 @@ export function NotificationProvider({ children }) {
     }
     const socket = socketRef.current
 
-    // Join every group room so we receive events from all groups
+    // Keep socket rooms aligned with current membership so a removed member
+    // stops receiving group events and Trust Score refresh signals immediately.
     const joinRooms = async () => {
       try {
         const { data: groups } = await axios.get('/groups')
+        const currentGroupIds = new Set(groups.map(g => g._id.toString()))
+
+        for (const joinedGroupId of joinedGroups.current) {
+          if (!currentGroupIds.has(joinedGroupId)) {
+            socket.emit('leave_group', joinedGroupId)
+            joinedGroups.current.delete(joinedGroupId)
+          }
+        }
+
         groups.forEach(g => {
-          socket.emit('join_group', g._id)
-          joinedGroups.current.add(g._id.toString())
+          const groupId = g._id.toString()
+          if (joinedGroups.current.has(groupId)) return
+          socket.emit('join_group', groupId)
+          joinedGroups.current.add(groupId)
         })
       } catch { /* silent */ }
     }
 
-    // Join on connect and on every reconnect
-    socket.on('connect', joinRooms)
-    joinRooms()
+    // Socket.IO clears room membership after reconnect; rebuild it from the
+    // current server-side group list rather than trusting the previous Set.
+    const onConnect = () => {
+      joinedGroups.current.clear()
+      void joinRooms()
+    }
+    const onGroupMembershipUpdated = () => { void joinRooms() }
+    socket.on('connect', onConnect)
+    socket.on('group_members_updated', onGroupMembershipUpdated)
+    socket.on('group_deleted', onGroupMembershipUpdated)
+    void joinRooms()
 
     // ── Safe id-to-string helper ──────────────────────────────────────────
     const str = (id) => id?.toString?.() ?? ''
@@ -287,7 +307,9 @@ export function NotificationProvider({ children }) {
     socket.on('settlement_evidence_submitted', onEvidenceSubmitted)
 
     return () => {
-      socket.off('connect',                      joinRooms)
+      socket.off('connect',                      onConnect)
+      socket.off('group_members_updated',        onGroupMembershipUpdated)
+      socket.off('group_deleted',                onGroupMembershipUpdated)
       socket.off('expense_added',                onExpenseAdded)
       socket.off('settlement_requested',         onSettlementRequested)
       socket.off('settlement_done',              onSettlementDone)
