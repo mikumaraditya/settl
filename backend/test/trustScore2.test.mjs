@@ -385,6 +385,12 @@ async function runTrustScore2Tests() {
     { group: testGroup._id, from: userA._id, to: userB._id, amount: 100, status: "confirmed", createdAt: new Date(scoreNow.getTime() - 2 * 864e5) },
   ]);
   const baselineScore = await getTrustScoreForUser(userA._id.toString());
+  const rejectedPaymentDeduction = baselineScore.deductions?.find((deduction) => deduction.key === "reliabilityIncidents");
+  if (baselineScore.status !== "ready" || !rejectedPaymentDeduction || rejectedPaymentDeduction.points <= 0) {
+    throw new Error("A preserved rejected settlement must deduct Trust Score even without an ActivityLog entry");
+  }
+  console.log("  ✅ PASS: Rejected settlement records directly apply a reliability deduction without ActivityLog");
+
   const overdueDueDate = new Date(scoreNow.getTime() - 2 * 864e5);
   const overdueSchedule = await SettlementSchedule.create({
     group: testGroup._id,
