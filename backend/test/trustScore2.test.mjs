@@ -219,6 +219,27 @@ async function runTrustScore2Tests() {
       throw new Error(`Finn's Trust Score tool must match the canonical API calculation: ${JSON.stringify(finnReport)}`);
     }
     console.log("  PASS: Finn's Trust Score tool returns the same eligibility state and overdue deduction as the canonical API");
+
+    const signalEvent = {
+      eventId: `new-member-overdue:${testGroup._id}`,
+      reason: "New-member overdue adjustment",
+    };
+    const firstSignal = await recordTrustScoreSnapshot(userC._id, signalEvent);
+    const retrySignal = await recordTrustScoreSnapshot(userC._id, signalEvent);
+    const signalRows = await ScoreHistory.find({
+      user: userC._id,
+      eventType: "score_signal",
+      eventId: signalEvent.eventId,
+    }).lean();
+    if (
+      firstSignal?.eventType !== "score_signal" ||
+      firstSignal.score !== null ||
+      retrySignal?._id?.toString() !== firstSignal._id.toString() ||
+      signalRows.length !== 1
+    ) {
+      throw new Error(`Pre-eligibility Trust Score adjustments must be persisted once without inventing a numerical score: ${JSON.stringify({ firstSignal, retrySignal, signalRows })}`);
+    }
+    console.log("  PASS: Pre-eligibility deductions create one non-numeric, idempotent score signal");
   }
 
   // TEST 2: Cancelled settlement does NOT drag down followThrough
@@ -529,7 +550,7 @@ async function runTrustScore2Tests() {
   await Settlement.deleteMany({ group: testGroup._id });
   await SettlementSchedule.deleteMany({ group: testGroup._id });
   await Expense.deleteMany({ group: testGroup._id });
-  await ScoreHistory.deleteMany({ user: { $in: [userA._id, userB._id] } });
+  await ScoreHistory.deleteMany({ user: { $in: [userA._id, userB._id, userC._id] } });
   await Group.findByIdAndDelete(testGroup._id);
   await User.deleteMany({ _id: { $in: [userA._id, userB._id, userC._id] } });
   await mongoose.disconnect();
