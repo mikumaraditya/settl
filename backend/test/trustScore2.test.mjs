@@ -410,8 +410,8 @@ async function runTrustScore2Tests() {
     throw new Error(`Payment awaiting receiver confirmation must not remain overdue: ${JSON.stringify(paymentPendingScore)}`);
   }
 
-  // TEST 7: Pending repayments create daily checkpoints as their reliability credit decays.
-  console.log("\n[TEST 7] Time-based pending repayment score decay");
+  // TEST 6: Pending repayments create daily checkpoints as their reliability credit decays.
+  console.log("\n[TEST 6] Time-based pending repayment score decay");
   {
     const now = new Date();
     const pendingDate = new Date(now.getTime() - 4 * 86400000 - 60 * 1000);
@@ -440,8 +440,8 @@ async function runTrustScore2Tests() {
     }
   }
 
-  // TEST 6: Every financial score event is recorded once, even when retried.
-  console.log("\n[TEST 6] Idempotent financial event Trust Score ledger");
+  // TEST 7: Every financial score event is recorded once, even when retried.
+  console.log("\n[TEST 7] Idempotent financial event Trust Score ledger");
   {
     const eventId = `trust-score-test:${testGroup._id}`;
     const event = {
