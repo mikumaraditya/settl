@@ -631,7 +631,7 @@ export default function SettleUp() {
                         )}
                         {schedule.status === 'accepted' && dueStatus === 'overdue' && (
                           <p className="text-[11px] text-rose-300 font-semibold">
-                            This repayment missed its agreed date. The payer's Trust Score is reduced until the receiver confirms payment.
+                            This repayment missed its agreed date. The overdue score deduction clears once the payer records the payment as sent; the receiver must still confirm receipt.
                           </p>
                         )}
                         {schedule.status !== 'payment_pending' && (
