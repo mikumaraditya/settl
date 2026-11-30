@@ -203,5 +203,6 @@ describe("Persistent notification routes", () => {
     const list = await asUser(ownerToken);
     assert.equal(list.status, 200);
     assert.equal(list.body.notifications.some(item => item.id === ownActive._id.toString()), false);
+    assert.equal(list.body.unreadCount, 0, "clearing notifications should reset the unread count");
   });
 });
