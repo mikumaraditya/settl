@@ -332,7 +332,7 @@ router.get("/trust-score/group/:groupId", protect, requireVerified, trustScoreRa
     }
     const group = await Group.findById(req.params.groupId).select("members").lean();
     if (!group) return res.status(404).json({ message: "Group not found." });
-    const memberIds = [...new Set((group.members || []).map((member) => String(member.user)).filter(Boolean))];
+    const memberIds = [...new Set((group.members || []).map((member) => member.user?.toString?.()).filter(Boolean))];
     if (!memberIds.includes(req.user.id)) {
       return res.status(403).json({ message: "You are not a member of this group." });
     }
@@ -353,7 +353,7 @@ router.get("/trust-score/group/:groupId", protect, requireVerified, trustScoreRa
           const startedGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
           const result = await getTrustScoreForUser(memberId);
           const currentGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
-          if (!bypassCache && shouldStoreTrustScoreCacheResult(startedGeneration, currentGeneration)) {
+          if (shouldStoreTrustScoreCacheResult(startedGeneration, currentGeneration)) {
             trustScoreCache.set(cacheKey, {
               data: result,
               expiresAt: Date.now() + TRUST_SCORE_CACHE_TTL_MS,
@@ -408,7 +408,7 @@ router.get("/trust-score/:userId", protect, requireVerified, trustScoreRateLimit
     const startedGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
     const result = await getTrustScoreForUser(targetUserId);
     const currentGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
-    if (!bypassCache && shouldStoreTrustScoreCacheResult(startedGeneration, currentGeneration)) {
+    if (shouldStoreTrustScoreCacheResult(startedGeneration, currentGeneration)) {
       trustScoreCache.set(cacheKey, {
         data: result,
         expiresAt: Date.now() + TRUST_SCORE_CACHE_TTL_MS,
