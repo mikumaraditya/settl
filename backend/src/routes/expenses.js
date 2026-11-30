@@ -453,11 +453,10 @@ router.patch("/:expenseId/splits/:splitUserId/acknowledge", async (req, res) => 
     }
     clearInsightCaches([expense.paidBy, ...expense.splits.map(item => item.user)]);
     try {
-      await recordTrustScoreSnapshot(
-        expense.paidBy,
-        `expense_acknowledged:${expense._id}:${req.user.id}`,
-        "A group member acknowledged their share of an upfront expense"
-      );
+      await recordTrustScoreSnapshot(expense.paidBy, {
+        eventId: `expense_acknowledged:${expense._id}:${req.user.id}`,
+        reason: "A group member acknowledged their share of an upfront expense",
+      });
     } catch (scoreError) {
       console.warn("Upfront contribution Trust Score update could not be completed:", scoreError);
     }
