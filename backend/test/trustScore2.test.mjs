@@ -13,6 +13,7 @@ import { computeMentorReport, getIsoWeekKey, calculateUpfrontContributionBonus }
 import { getTrustScoreForUser, getOverdueRepaymentSchedules, recordTrustScoreSnapshot } from "../src/routes/insights.js";
 import { calculateOverduePenaltyPoints } from "../src/utils/financialMentor.js";
 import { processPendingSettlementTrustScoreStages } from "../src/services/settlementReminderWorker.js";
+import { MENTOR_TOOLS_REGISTRY } from "../src/services/mentorTools.js";
 
 async function runTrustScore2Tests() {
   const { testUri, testDbName } = getTestDbConfig();
@@ -205,6 +206,19 @@ async function runTrustScore2Tests() {
       throw new Error(`A new member's overdue deduction must remain visible without unlocking a numerical score: ${JSON.stringify(res)}`);
     }
     console.log("  PASS: Numerical score remains locked, while the 4-day overdue deduction is visible as a pending adjustment");
+
+    const finnTrustScoreTool = MENTOR_TOOLS_REGISTRY.find((tool) => tool.name === "getTrustScoreDetails");
+    const finnReport = await finnTrustScoreTool.handler(userC._id.toString());
+    const finnOverdueDeduction = finnReport.deductions?.find((item) => item.key === "overdueRepayments");
+    if (
+      finnReport.status !== res.status ||
+      finnReport.score !== res.score ||
+      !finnOverdueDeduction ||
+      finnOverdueDeduction.points !== overdueDeduction.points
+    ) {
+      throw new Error(`Finn's Trust Score tool must match the canonical API calculation: ${JSON.stringify(finnReport)}`);
+    }
+    console.log("  PASS: Finn's Trust Score tool returns the same eligibility state and overdue deduction as the canonical API");
   }
 
   // TEST 2: Cancelled settlement does NOT drag down followThrough
