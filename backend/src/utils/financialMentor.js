@@ -402,7 +402,7 @@ export function computeMentorReport(settlements = [], personalExpenses = [], rej
       label: "Missed repayment dates",
       value: Math.max(0, 100 - overduePenaltyPoints),
       penaltyApplied: overduePenaltyPoints,
-      description: "A lighter penalty applies during the 3-day grace period (1, 2, then 2 points). From Day 4, overdue-tier penalties increase with lateness, combined with diminishing impact and capped at 30. The deduction is removed after payment confirmation."
+      description: "A lighter penalty applies during the 3-day grace period (1, 2, then 2 points). From Day 4, overdue-tier penalties increase with lateness, combined with diminishing impact and capped at 30. The overdue deduction is removed once the payer records the payment as sent; the receiver still confirms receipt to complete the settlement."
     });
   }
 
