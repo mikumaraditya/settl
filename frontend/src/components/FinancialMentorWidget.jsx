@@ -1,12 +1,14 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import axios from '../api/axios';
 import { useAuth } from '../context/AuthContext';
+import { useNotifications } from '../context/NotificationContext';
 import { MENTOR_NAME } from '../constants/mentor';
 import MentorChat from './MentorChat';
 import MentorOnboardingModal from './MentorOnboardingModal';
 
 export default function FinancialMentorWidget() {
   const { user } = useAuth();
+  const { trustScoreVersion } = useNotifications();
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('chat'); // 'chat' or 'report'
   const [mentor, setMentor] = useState(null);
@@ -32,6 +34,7 @@ export default function FinancialMentorWidget() {
   const menuRef = useRef(null);
   const chatRef = useRef(null);
   const previousFocusRef = useRef(null);
+  const lastFetchedScoreVersionRef = useRef(-1);
 
   const getScoreBandStyle = (band) => {
     switch (band) {
@@ -205,12 +208,9 @@ export default function FinancialMentorWidget() {
 
   const handleSwitchTab = (tab) => {
     setActiveTab(tab);
-    if (tab === 'report' && !hasFetched) {
-      fetchMentor();
-    }
   };
 
-  const fetchMentor = async (force = false) => {
+  const fetchMentor = useCallback(async (force = false) => {
     setLoading(true);
     setError('');
     try {
@@ -219,12 +219,22 @@ export default function FinancialMentorWidget() {
 
       setMentor(data);
       setHasFetched(true);
+      lastFetchedScoreVersionRef.current = trustScoreVersion;
     } catch (err) {
       setError(err.response?.data?.message || 'Your mentor report is unavailable right now.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [trustScoreVersion]);
+
+  // Keep Finn's Trust Score report synchronized with score events. The version
+  // check also catches up when the panel was closed during a score change.
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'report') return;
+    if (!hasFetched || lastFetchedScoreVersionRef.current !== trustScoreVersion) {
+      void fetchMentor(trustScoreVersion > 0);
+    }
+  }, [isOpen, activeTab, hasFetched, trustScoreVersion, fetchMentor]);
 
   if (!user) return null;
 
