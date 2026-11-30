@@ -527,7 +527,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
 
     // 3. Reliability
     if (report.signals.overdueRepaymentCount > 0) {
-      observations.push(`${report.signals.overdueRepaymentCount} accepted repayment(s) are overdue. Your Trust Score includes a ${report.signals.overduePenaltyPoints}-point missed-deadline deduction until the receiver confirms payment.`);
+      observations.push(`${report.signals.overdueRepaymentCount} accepted repayment(s) are overdue. Your Trust Score includes a ${report.signals.overduePenaltyPoints}-point missed-deadline deduction until you record the payment as sent.`);
     }
     const rejectionsCount = report.signals.rejectionsCount || 0;
     const totalSettlements = report.signals.totalSettlements || 0;
