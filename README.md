@@ -257,7 +257,7 @@ $$
 - **Important Distinction**: This is **peer confirmation** within Settl. It is not bank verification of transfer execution or proof that a bank statement was audited.
 
 ### Score History & Idempotent Ledger
-- **Model**: `ScoreHistory` records the score, point delta, human-readable reason, stable event ID, event type, and timestamp.
+- **Model**: `ScoreHistory` records numerical scores, point deltas, human-readable reasons, stable event IDs, event types, and timestamps. Before eligibility, `score_signal` rows record adjustments with `score: null`; they trigger live refreshes but do not enter the numeric ledger.
 - **Event updates**: Expense creation/edits/deletion, upfront-share acknowledgements, repayment requests/confirmations/cancellations/rejections/expiries, group membership changes, and time-based overdue/staleness transitions write score checkpoints.
 - **Idempotency**: Each financial event and each time-based penalty stage has a stable event ID protected by a unique database index. Retries return the existing checkpoint instead of duplicating it. Weekly snapshots are also unique by ISO week.
 - **Score Trend**: The API exposes the latest recorded event delta as `scoreTrend`, with `previousScore` and `daysAgo`, instead of showing a misleading zero after an event checkpoint.
@@ -424,7 +424,8 @@ Settl/
 │   │   │   ├── knowledgeService.js   # Keyword search and citation formatter for facts
 │   │   │   ├── llmService.js         # Gemini API client with fallback models & retries
 │   │   │   ├── mentorAgent.js        # Finn agent loop, system prompt, tool execution
-│   │   │   └── mentorTools.js        # Registry of 16 deterministic Finn tools
+│   │   │   ├── mentorTools.js        # Registry of 16 deterministic Finn tools
+│   │   │   └── trustScoreService.js  # Shared Trust Score calculation for APIs, leaderboard, and Finn
 │   │   ├── utils/
 │   │   │   ├── debtSimplify.js       # Greedy debt simplification algorithm
 │   │   │   ├── email.js              # Nodemailer email verification dispatch
@@ -636,6 +637,7 @@ All application endpoints are mounted under `/api` and require authenticated HTT
 | Method | Endpoint | Access | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/insights/trust-score/:userId` | Protected | Compute authoritative Trust Score (0–100) for a group member, including status, factor breakdown, active deductions, and bonuses. |
+| `GET` | `/api/insights/trust-score/group/:groupId` | Protected | Fetch all current group members’ Trust Score states in one request; requires current group membership and includes pending adjustments for ineligible members. |
 | `GET` | `/api/insights/mentor` | Protected | Full mentor report: score, trend, factor breakdown, pending commitments, history. |
 | `GET` | `/api/insights/tips` | Protected | AI-generated financial tips based on group spending patterns. |
 
@@ -693,7 +695,7 @@ User ────< Group (members.user)
 4. **`Settlement`**: Peer transaction between `from` and `to` members. `status` lifecycle transitions through `pending`, `confirmed`, `cancelled`, `expired`, and `rejected`. Stores `dueDate`, `rejectionReason`, an optional payer-provided `upiReference` (not independently verified), and `sourceExpenseIds` snapshotting the group's expense ledger when the payment was validated.
 5. **`SettlementSchedule`**: Separate future-repayment agreement with payer, receiver, amount, date-only due date, response state, optional linked payment, and `sourceExpenseIds` snapshotting the group's expense ledger when the agreement was created. Only payment confirmation completes a schedule; a proposal or acceptance never changes group balances. Accepted schedules expose due tomorrow, due today, and overdue states.
 6. **`ActivityLog`**: Immutable audit record tracking expense, settlement, and schedule lifecycle events (`schedule_proposed`, `schedule_accepted`, `schedule_rejected`, `schedule_cancelled`, `schedule_completed`) with metadata.
-7. **`ScoreHistory`**: Historical ledger of Trust Scores containing `score`, `delta`, `reason`, `eventId`, and `eventType` (`initial_baseline`, `score_adjustment`, `weekly_snapshot`).
+7. **`ScoreHistory`**: Historical ledger of Trust Score adjustments containing `score`, `delta`, `reason`, `eventId`, and `eventType` (`initial_baseline`, `score_adjustment`, `score_signal`, `weekly_snapshot`). A `score_signal` stores an idempotent pre-eligibility adjustment with `score: null` and is excluded from numeric history and trends.
 8. **`UserFinancialProfile`**: Consent-gated profile storing `status`, `monthlyIncome`, `monthlySavingsTarget`, `goals` (`name`, `targetAmount`, `deadline`, `savedSoFar`), `riskComfort`, and `consentToUseForMentor`.
 9. **`MentorConversation`**: Multiple named, archivable Finn sessions per user. Each session stores its own message history, activity timestamps, and independent in-flight request lease.
 10. **`Message`**: Real-time group chat message with `group`, `sender`, and `content`.
