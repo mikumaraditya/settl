@@ -108,7 +108,7 @@ const addMonthsToDateOnly = (dateOnly, months) => {
   target.setUTCDate(Math.min(day, lastDay));
   return target.toISOString().slice(0, 10);
 };
-import { clearInsightCaches } from './insights.js';
+import { clearInsightCaches, recordTrustScoreSnapshot, recordTrustScoreSnapshots } from './insights.js';
 
 const router = express.Router();
 
@@ -162,6 +162,10 @@ export async function autoExpirePendingSettlements(groupId = null) {
       }).catch(error => console.error("Could not record settlement-expired activity:", error));
 
       clearInsightCaches([expired.from?.toString(), expired.to?.toString()]);
+      await recordTrustScoreSnapshot(expired.from, {
+        eventId: `settlement_expired:${expired._id}`,
+        reason: "A repayment request expired without receiver confirmation",
+      }).catch((scoreError) => console.warn("Expired-settlement Trust Score update failed:", scoreError));
     }
     return expiredCount;
   } catch (err) {
@@ -566,6 +570,10 @@ router.post("/settle", protect, async (req, res) => {
     // Bust the payer's cached trust score — a new pending settlement
     // changes their repayment-reliability picture immediately.
     clearInsightCaches([req.user.id]);
+    await recordTrustScoreSnapshot(req.user.id, {
+      eventId: `settlement_requested:${settlement._id}`,
+      reason: "You initiated a repayment and are waiting for the receiver to confirm it",
+    }).catch((scoreError) => console.warn("Settlement-request Trust Score update failed:", scoreError));
     await releaseGroupWrite(reservedGroupId, reservedMutationToken);
     reservedGroupId = null;
   } catch (error) {
@@ -657,6 +665,10 @@ router.post("/confirm", protect, async (req, res) => {
         // confirming the settlement but before completing the schedule.
         await completeLinkedSchedule(current, req.user.id);
         clearInsightCaches([fromUserId]);
+        await recordTrustScoreSnapshot(fromUserId, {
+          eventId: `settlement_confirmed:${current._id}`,
+          reason: "The receiver confirmed your repayment",
+        }).catch((scoreError) => console.warn("Settlement-confirmation Trust Score update failed:", scoreError));
         return res.json(current);
       }
       return res.status(409).json({ message: "This settlement is no longer pending and cannot be confirmed" });
@@ -680,6 +692,10 @@ router.post("/confirm", protect, async (req, res) => {
     }).catch(error => console.error("Could not record settlement-confirmed activity:", error));
 
     clearInsightCaches([fromUserId]);
+    await recordTrustScoreSnapshot(fromUserId, {
+      eventId: `settlement_confirmed:${settlement._id}`,
+      reason: "The receiver confirmed your repayment",
+    }).catch((scoreError) => console.warn("Settlement-confirmation Trust Score update failed:", scoreError));
     return res.json(populated);
   } catch (error) {
     console.error("Error confirming settlement:", error);
@@ -744,6 +760,10 @@ const handlePayerCancel = async (req, res) => {
       if (current?.status === "cancelled") {
         await restoreLinkedSchedule(current._id);
         clearInsightCaches([req.user.id, current.to?.toString()]);
+        await recordTrustScoreSnapshot(req.user.id, {
+          eventId: `settlement_cancelled:${current._id}`,
+          reason: "You cancelled the repayment request",
+        }).catch((scoreError) => console.warn("Settlement-cancellation Trust Score update failed:", scoreError));
         return res.json({ message: "Settlement request cancelled successfully", settlement: current });
       }
       return res.status(409).json({ message: "This settlement is no longer pending and cannot be cancelled" });
@@ -763,6 +783,10 @@ const handlePayerCancel = async (req, res) => {
       toId: settlement.to.toString(),
     });
     clearInsightCaches([req.user.id, settlement.to.toString()]);
+    await recordTrustScoreSnapshot(req.user.id, {
+      eventId: `settlement_cancelled:${settlement._id}`,
+      reason: "You cancelled the repayment request",
+    }).catch((scoreError) => console.warn("Settlement-cancellation Trust Score update failed:", scoreError));
 
     return res.json({ message: "Settlement request cancelled successfully", settlement });
   } catch (error) {
@@ -845,6 +869,10 @@ router.post("/reject", protect, async (req, res) => {
       if (current?.status === "rejected") {
         await restoreLinkedSchedule(current._id);
         clearInsightCaches([fromUserId, req.user.id]);
+        await recordTrustScoreSnapshot(fromUserId, {
+          eventId: `settlement_rejected:${current._id}`,
+          reason: "The receiver rejected your repayment because the payment could not be verified",
+        }).catch((scoreError) => console.warn("Settlement-rejection Trust Score update failed:", scoreError));
         return res.json({ message: "Settlement request rejected", settlement: current });
       }
       return res.status(409).json({ message: "This settlement is no longer pending and cannot be rejected" });
@@ -869,6 +897,10 @@ router.post("/reject", protect, async (req, res) => {
     }).catch(error => console.error("Could not record settlement-rejected activity:", error));
 
     clearInsightCaches([fromUserId, req.user.id]);
+    await recordTrustScoreSnapshot(fromUserId, {
+      eventId: `settlement_rejected:${settlement._id}`,
+      reason: "The receiver rejected your repayment because the payment could not be verified",
+    }).catch((scoreError) => console.warn("Settlement-rejection Trust Score update failed:", scoreError));
     return res.json({ message: "Settlement request rejected", settlement });
   } catch (error) {
     console.error("Error rejecting settlement request:", error);
@@ -1236,7 +1268,12 @@ router.post("/schedule/:scheduleId/cancel", async (req, res) => {
     ).populate("from to", "name email upiId");
     if (!schedule) return res.status(404).json({ message: "No cancellable payment schedule found" });
 
-    clearInsightCaches([schedule.from?._id?.toString?.() || schedule.from?.toString?.(), schedule.to?._id?.toString?.() || schedule.to?.toString?.()]);
+    const payerId = schedule.from?._id?.toString?.() || schedule.from?.toString?.();
+    clearInsightCaches([payerId, schedule.to?._id?.toString?.() || schedule.to?.toString?.()]);
+    await recordTrustScoreSnapshot(payerId, {
+      eventId: `schedule_cancelled:${schedule._id}`,
+      reason: "An accepted repayment deadline was cancelled",
+    }).catch((scoreError) => console.warn("Schedule-cancellation Trust Score update failed:", scoreError));
     safeEmitSchedule(schedule, "schedule_cancelled");
     await ActivityLog.create({
       group: schedule.group, actor: req.user.id, type: "schedule_cancelled",
