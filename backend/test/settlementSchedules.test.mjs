@@ -1359,27 +1359,35 @@ test("overdue accepted schedules notify both participants once and cannot be can
       "Day-4 reminders must be idempotent across repeated scans",
     );
 
-    // Simulate a worker outage on Day 11; scanning on Day 12 should catch up.
+    // Simulate a separate schedule whose Day-4 reminder was missed.
     const day6 = new Date(`${addDaysDateOnly(today, 2)}T15:00:00.000Z`);
-    // Simulate a missed Day-4 scan; Day 6 should still catch up.
+    const missedDay4Schedule = await SettlementSchedule.create({
+      group: overdueGroup._id,
+      from: userA._id,
+      to: userB._id,
+      amount: 80,
+      dueDate: new Date(`${addDaysDateOnly(today, -2)}T12:00:00.000Z`),
+      timeZone: "UTC",
+      status: "accepted",
+      active: true,
+    });
     await processSettlementScheduleReminders({ now: day6 });
-    assert.equal(
-      await Notification.countDocuments({ schedule: schedule._id, reminderStage: "overdue" }),
-      2,
-      "Day-6 catch-up should create the missed Day-4 overdue reminders",
-    );
-    const catchupRows = await Notification.find({ schedule: schedule._id, reminderStage: "overdue" }).lean();
+    const catchupRows = await Notification.find({
+      schedule: missedDay4Schedule._id,
+      reminderStage: "overdue",
+    }).lean();
+    assert.equal(catchupRows.length, 2, "Day-6 catch-up should create the missed Day-4 reminders");
     assert.equal(
       catchupRows.every(item => item.dedupeKey.includes("day4")),
       true,
-      "the catch-up scan should use the same Day-4 dedupe key",
+      "the catch-up scan should use the stable Day-4 dedupe key",
     );
 
     await processSettlementScheduleReminders({ now: day6 });
     assert.equal(
-      await Notification.countDocuments({ schedule: schedule._id, reminderStage: "overdue" }),
-      4,
-      "weekly reminders must remain idempotent on repeated scans",
+      await Notification.countDocuments({ schedule: missedDay4Schedule._id, reminderStage: "overdue" }),
+      2,
+      "catch-up reminders must remain idempotent across repeated scans",
     );
   } finally {
     await Promise.all([
