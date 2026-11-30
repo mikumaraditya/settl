@@ -2327,16 +2327,21 @@ export default function GroupDetail() {
                               }
                             })()}
                           </div>
+                          {scoreData?.status === "ready" && scoreData.deductions?.length > 0 && (
+                            <p
+                              className="mt-1 text-[9px] font-semibold text-rose-400 leading-snug"
+                              title={scoreData.deductions.map((item) => `${item.label}: -${item.points} pts. ${item.description}`).join("\n")}
+                            >
+                              {scoreData.deductions.reduce((total, item) => total + item.points, 0)} Trust Score penalty points · {scoreData.deductions.map((item) => item.label).join(", ")}
+                            </p>
+                          )}
+                          {scoreData?.status === "ready" && scoreData.bonuses?.length > 0 && (
+                            <p className="mt-1 text-[9px] font-semibold text-emerald-400 leading-snug">
+                              +{scoreData.bonuses.reduce((total, item) => total + item.points, 0)} bonus points · {scoreData.bonuses.map((item) => item.label).join(", ")}
+                            </p>
+                          )}
                         </div>
                       </div>
-                      {scoreData?.status === "ready" && scoreData.deductions?.length > 0 && (
-                        <p
-                          className="mt-1 text-[9px] font-semibold text-rose-400 leading-snug"
-                          title={scoreData.deductions.map((item) => `${item.label}: -${item.points} pts. ${item.description}`).join("\n")}
-                        >
-                          {scoreData.deductions.reduce((total, item) => total + item.points, 0)} Trust Score penalty points · {scoreData.deductions.map((item) => item.label).join(", ")}
-                        </p>
-                      )}
                       <div className="flex items-center gap-2 flex-shrink-0">
                         {m.role === 'admin'
                           ? <span className="text-[8px] font-bold bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded-lg uppercase">Admin</span>
