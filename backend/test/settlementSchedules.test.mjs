@@ -1363,8 +1363,8 @@ test("overdue accepted schedules notify both participants once and cannot be can
     const day6 = new Date(`${addDaysDateOnly(today, 2)}T15:00:00.000Z`);
     const missedDay4Schedule = await SettlementSchedule.create({
       group: overdueGroup._id,
-      from: userA._id,
-      to: userB._id,
+      from: userB._id,
+      to: userA._id,
       amount: 80,
       dueDate: new Date(`${addDaysDateOnly(today, -2)}T12:00:00.000Z`),
       timeZone: "UTC",
