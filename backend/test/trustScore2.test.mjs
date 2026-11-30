@@ -10,7 +10,7 @@ import Settlement from "../src/models/Settlement.js";
 import ScoreHistory from "../src/models/ScoreHistory.js";
 import SettlementSchedule from "../src/models/SettlementSchedule.js";
 import { computeMentorReport, getIsoWeekKey, calculateUpfrontContributionBonus } from "../src/utils/financialMentor.js";
-import { getTrustScoreForUser, getOverdueRepaymentSchedules } from "../src/routes/insights.js";
+import { getTrustScoreForUser, getOverdueRepaymentSchedules, recordTrustScoreSnapshot } from "../src/routes/insights.js";
 import { calculateOverduePenaltyPoints } from "../src/utils/financialMentor.js";
 
 async function runTrustScore2Tests() {
@@ -393,6 +393,7 @@ async function runTrustScore2Tests() {
     baselineScore.status === "ready" &&
     overdueScore.overdueRepaymentCount === 1 &&
     overdueScore.overduePenaltyPoints === 2 &&
+    overdueScore.deductions?.some((deduction) => deduction.key === "overdueRepayments" && deduction.points === 2) &&
     overdueScore.score === Math.max(0, baselineScore.score - 2)
   ) {
     console.log("  ✅ PASS: A 2-day overdue schedule deducts the lighter grace-period penalty of 2 points");
@@ -406,6 +407,36 @@ async function runTrustScore2Tests() {
     console.log("  ✅ PASS: Once payment is marked sent, the deadline deduction is lifted while receiver confirmation is pending");
   } else {
     throw new Error(`Payment awaiting receiver confirmation must not remain overdue: ${JSON.stringify(paymentPendingScore)}`);
+  }
+
+  // TEST 6: Every financial score event is recorded once, even when retried.
+  console.log("\n[TEST 6] Idempotent financial event Trust Score ledger");
+  {
+    const eventId = `trust-score-test:${testGroup._id}`;
+    const event = {
+      eventId,
+      reason: "Test repayment event was processed",
+    };
+    const firstEntry = await recordTrustScoreSnapshot(userA._id, event);
+    const retryEntry = await recordTrustScoreSnapshot(userA._id, event);
+    const matchingEntries = await ScoreHistory.find({
+      user: userA._id,
+      eventType: "score_adjustment",
+      eventId,
+    }).lean();
+
+    if (
+      firstEntry &&
+      retryEntry &&
+      firstEntry._id.toString() === retryEntry._id.toString() &&
+      matchingEntries.length === 1 &&
+      Number.isFinite(firstEntry.score) &&
+      firstEntry.reason.includes(event.reason)
+    ) {
+      console.log("  ✅ PASS: Financial event checkpoint is persisted once and replays the original ledger entry");
+    } else {
+      throw new Error(`Financial event checkpoint was not idempotent: ${JSON.stringify({ firstEntry, retryEntry, matchingEntries })}`);
+    }
   }
 
   console.log("\n[CLEANUP] Cleaning up test records...");
