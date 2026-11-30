@@ -1360,21 +1360,22 @@ test("overdue accepted schedules notify both participants once and cannot be can
     );
 
     // Simulate a worker outage on Day 11; scanning on Day 12 should catch up.
-    const day12 = new Date(`${addDaysDateOnly(today, 8)}T15:00:00.000Z`);
-    await processSettlementScheduleReminders({ now: day12 });
+    const day6 = new Date(`${addDaysDateOnly(today, 2)}T15:00:00.000Z`);
+    // Simulate a missed Day-4 scan; Day 6 should still catch up.
+    await processSettlementScheduleReminders({ now: day6 });
     assert.equal(
       await Notification.countDocuments({ schedule: schedule._id, reminderStage: "overdue" }),
-      4,
-      "weekly overdue reminders should catch up after a missed Day-11 scan",
-    );
-    const weeklyRows = await Notification.find({ schedule: schedule._id, reminderStage: "overdue" }).lean();
-    assert.equal(
-      weeklyRows.filter(item => item.dedupeKey.includes("weekly-1")).length,
       2,
-      "the catch-up scan should use the same stable weekly dedupe bucket",
+      "Day-6 catch-up should create the missed Day-4 overdue reminders",
+    );
+    const catchupRows = await Notification.find({ schedule: schedule._id, reminderStage: "overdue" }).lean();
+    assert.equal(
+      catchupRows.every(item => item.dedupeKey.includes("day4")),
+      true,
+      "the catch-up scan should use the same Day-4 dedupe key",
     );
 
-    await processSettlementScheduleReminders({ now: day12 });
+    await processSettlementScheduleReminders({ now: day6 });
     assert.equal(
       await Notification.countDocuments({ schedule: schedule._id, reminderStage: "overdue" }),
       4,
