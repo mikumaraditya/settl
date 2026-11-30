@@ -64,7 +64,7 @@ export default function GroupDetail() {
   const [expensePageError, setExpensePageError] = useState('')
   const [expenses, setExpenses] = useState([])
   const [acknowledgingSplitId, setAcknowledgingSplitId] = useState(null)
-  const [expenseAcknowledgeError, setExpenseAcknowledgeError] = useState('')
+  const [expenseAcknowledgeError, setExpenseAcknowledgeError] = useState(null)
   const [loading, setLoading]   = useState(true)
 
   // ── Pagination state ─────────────────────────────────────────────────────────
@@ -393,7 +393,7 @@ export default function GroupDetail() {
 
     const results = await Promise.all(memberIds.map(async (id) => {
       try {
-        const { data } = await axios.get(`/insights/trust-score/${id}`);
+        const { data } = await axios.get(`/insights/trust-score/${id}?bypassCache=true`);
         return { id, data };
       } catch {
         return null;
@@ -786,7 +786,10 @@ export default function GroupDetail() {
       setExpenses(prev => prev.map(item => item._id === data._id ? data : item))
       await fetchMemberScores()
     } catch (error) {
-      setExpenseAcknowledgeError(error.response?.data?.message || 'Unable to acknowledge this share right now.')
+      setExpenseAcknowledgeError({
+        expenseId: expense._id,
+        message: error.response?.data?.message || 'Unable to acknowledge this share right now.',
+      })
     } finally {
       setAcknowledgingSplitId(null)
     }
@@ -1510,6 +1513,11 @@ export default function GroupDetail() {
                                   </div>
 
                                   {/* Split details */}
+                                  {expenseAcknowledgeError?.expenseId === expense._id && (
+                                    <p role="alert" className="mt-3 rounded-xl border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-[10px] font-semibold text-rose-300">
+                                      {expenseAcknowledgeError.message}
+                                    </p>
+                                  )}
                                   <div className="border-t border-white/5 pt-3.5">
                                     <p className="text-[9px] font-bold text-on-surface-variant uppercase tracking-wider mb-2">Split Details</p>
                                     <div className="flex flex-wrap gap-2">
