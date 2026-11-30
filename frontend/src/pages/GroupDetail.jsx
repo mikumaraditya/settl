@@ -2332,7 +2332,7 @@ export default function GroupDetail() {
                               className="mt-1 text-[9px] font-semibold text-rose-400 leading-snug"
                               title={scoreData.deductions.map((item) => `${item.label}: -${item.points} pts. ${item.description}`).join("\n")}
                             >
-                              {scoreData.deductions.reduce((total, item) => total + item.points, 0)} Trust Score penalty points · {scoreData.deductions.map((item) => item.label).join(", ")}
+                              −{scoreData.deductions.reduce((total, item) => total + item.points, 0)} pts · {scoreData.deductions.map((item) => item.label).join(", ")}
                             </p>
                           )}
                           {scoreData?.status === "ready" && scoreData.bonuses?.length > 0 && (
