@@ -1005,6 +1005,18 @@ export default function GroupDetail() {
     const onSettlementRequested = () => { fetchSettlements(); refreshScoresFromSocket() }
     const onScheduleChanged = () => { fetchSettlements(); refreshScoresFromSocket() }
     const onTrustScoreUpdated = () => refreshScoresFromSocket()
+    const onGroupMembersUpdated = async () => {
+      try {
+        const { data } = await axios.get(`/groups/${id}`);
+        setGroup(data);
+        await fetchMemberScores(data?.members);
+      } catch (error) {
+        // A removed member no longer has access to this group's leaderboard.
+        if (error.response?.status === 403 || error.response?.status === 404) {
+          navigate('/dashboard');
+        }
+      }
+    }
     const onMessageCreated = (message) => {
       setMessages(prev => {
         if (prev.some(m => m._id === message._id)) return prev;
@@ -1033,6 +1045,7 @@ export default function GroupDetail() {
     socket.on('schedule_cancelled',            onScheduleChanged)
     socket.on('schedule_completed',            onScheduleChanged)
     socket.on('trust_score_updated',           onTrustScoreUpdated)
+    socket.on('group_members_updated',         onGroupMembersUpdated)
     socket.on('message_created',              onMessageCreated)
 
     return () => {
@@ -1047,6 +1060,7 @@ export default function GroupDetail() {
       socket.off('schedule_cancelled',            onScheduleChanged)
       socket.off('schedule_completed',            onScheduleChanged)
       socket.off('trust_score_updated',           onTrustScoreUpdated)
+      socket.off('group_members_updated',         onGroupMembersUpdated)
       socket.off('message_created',              onMessageCreated)
       socket.disconnect()
       socketRef.current = null
