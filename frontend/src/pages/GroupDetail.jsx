@@ -384,8 +384,8 @@ export default function GroupDetail() {
 
   // Fetch the latest score for every visible member. Do not skip already-loaded
   // members: their score can change after any financial event or overdue stage.
-  const fetchMemberScores = useCallback(async () => {
-    const memberIds = [...new Set((group?.members || [])
+  const fetchMemberScores = useCallback(async (members = group?.members) => {
+    const memberIds = [...new Set((members || [])
       .map((member) => member.user?._id)
       .filter(Boolean)
       .map(String))];
@@ -418,10 +418,6 @@ export default function GroupDetail() {
     memberScoreRefreshRef.current = fetchMemberScores;
   }, [fetchMemberScores]);
 
-  useEffect(() => {
-    void fetchMemberScores();
-  }, [fetchMemberScores]);
-
   // ── Socket ref ────────────────────────────────────────────────────────────────
   const socketRef = useRef(null)
 
@@ -441,6 +437,10 @@ export default function GroupDetail() {
       if (groupResult.status === 'fulfilled') {
         setGroup(groupResult.value.data)
         setGroupLoadError('')
+        // Hydrate leaderboard scores from the exact member list just returned.
+        // This avoids a setState-producing fetch inside an effect and keeps the
+        // initial leaderboard populated without an unrelated settlement refresh.
+        void fetchMemberScores(groupResult.value.data?.members)
       } else {
         const error = groupResult.reason
         setGroupLoadError(error.response?.data?.message || 'Group details could not be refreshed. Please try again.')
@@ -495,7 +495,6 @@ export default function GroupDetail() {
       setTransactions(Array.isArray(data.transactions) ? data.transactions : [])
       setConfirmedSettlements(Array.isArray(data.confirmedSettlements) ? data.confirmedSettlements : [])
       setSettlementHasLoaded(true)
-      setMemberScores({})
     } catch (err) {
       setSettlementLoadError(err.response?.data?.message || 'Group balances and settlement history could not be loaded. Please retry.')
     } finally {
