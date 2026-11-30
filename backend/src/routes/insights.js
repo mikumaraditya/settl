@@ -13,7 +13,6 @@ import { computeWhatIfProjection, getIsoWeekKey } from "../utils/financialMentor
 import { getUserFinancialSummary } from "../services/mentorTools.js";
 import {
   getOverdueRepaymentSchedules,
-  getTrustScoreAdjustments,
   getTrustScoreForUser,
 } from "../services/trustScoreService.js";
 export { getOverdueRepaymentSchedules, getTrustScoreForUser };
@@ -404,9 +403,6 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
         .lean(),
     ]);
     const overdueSchedules = getOverdueRepaymentSchedules(acceptedSchedulesRaw);
-    const rejectionEvents = rejections.map((rejection) => ({
-      createdAt: rejection.updatedAt || rejection.createdAt,
-    }));
 
     const groupNames = new Map(groups.map((group) => [group._id.toString(), group.name]));
 
