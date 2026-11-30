@@ -64,7 +64,7 @@ export default function GroupDetail() {
   const [expensePageError, setExpensePageError] = useState('')
   const [expenses, setExpenses] = useState([])
   const [acknowledgingSplitId, setAcknowledgingSplitId] = useState(null)
-  const [expenseAcknowledgeError, setExpenseAcknowledgeError] = useState('')
+  const [expenseAcknowledgeError, setExpenseAcknowledgeError] = useState(null)
   const [loading, setLoading]   = useState(true)
 
   // ── Pagination state ─────────────────────────────────────────────────────────
@@ -382,37 +382,38 @@ export default function GroupDetail() {
   const [settlementLoadError, setSettlementLoadError] = useState('')
   const [memberScores, setMemberScores]             = useState({})
 
-  // Fetch trust scores for group members in parallel
-  useEffect(() => {
-    if (!group?.members) return;
+  // Fetch the whole leaderboard in one request so larger groups do not
+  // exhaust the per-user Trust Score rate limit with one request per member.
+  const fetchMemberScores = useCallback(async (members = group?.members) => {
+    const memberIds = [...new Set((members || [])
+      .map((member) => member.user?._id)
+      .filter(Boolean)
+      .map(String))];
+    if (memberIds.length === 0) {
+      setMemberScores({});
+      return;
+    }
 
-    const fetchScores = async () => {
-      const promises = group.members
-        .map(m => m.user?._id)
-        .filter(id => id && !memberScores[id])
-        .map(async (id) => {
-          try {
-            const { data } = await axios.get(`/insights/trust-score/${id}`);
-            return { id, data };
-          } catch {
-            return { id, data: { status: "error", scoreBand: "N/A", score: null } };
-          }
-        });
-
-      if (promises.length === 0) return;
-
-      const results = await Promise.all(promises);
-      setMemberScores(prev => {
-        const next = { ...prev };
-        results.forEach(({ id, data }) => {
-          next[id] = data;
+    try {
+      const { data } = await axios.get(`/insights/trust-score/group/${id}?bypassCache=true`);
+      const returnedScores = data?.scores || {};
+      setMemberScores((previous) => {
+        const next = {};
+        memberIds.forEach((memberId) => {
+          next[memberId] = returnedScores[memberId] || previous[memberId];
         });
         return next;
       });
-    };
+    } catch {
+      // Preserve the last known leaderboard if a refresh fails transiently.
+    }
+  }, [group?.members, id]);
 
-    fetchScores();
-  }, [group?.members, memberScores]);
+  const memberScoreRefreshRef = useRef(fetchMemberScores);
+
+  useEffect(() => {
+    memberScoreRefreshRef.current = fetchMemberScores;
+  }, [fetchMemberScores]);
 
   // ── Socket ref ────────────────────────────────────────────────────────────────
   const socketRef = useRef(null)
@@ -433,6 +434,10 @@ export default function GroupDetail() {
       if (groupResult.status === 'fulfilled') {
         setGroup(groupResult.value.data)
         setGroupLoadError('')
+        // Hydrate leaderboard scores from the exact member list just returned.
+        // This avoids a setState-producing fetch inside an effect and keeps the
+        // initial leaderboard populated without an unrelated settlement refresh.
+        void fetchMemberScores(groupResult.value.data?.members)
       } else {
         const error = groupResult.reason
         setGroupLoadError(error.response?.data?.message || 'Group details could not be refreshed. Please try again.')
@@ -487,7 +492,6 @@ export default function GroupDetail() {
       setTransactions(Array.isArray(data.transactions) ? data.transactions : [])
       setConfirmedSettlements(Array.isArray(data.confirmedSettlements) ? data.confirmedSettlements : [])
       setSettlementHasLoaded(true)
-      setMemberScores({})
     } catch (err) {
       setSettlementLoadError(err.response?.data?.message || 'Group balances and settlement history could not be loaded. Please retry.')
     } finally {
@@ -754,6 +758,7 @@ export default function GroupDetail() {
       setExpenseError('')
       await Promise.all([
         fetchSettlements(),
+        fetchMemberScores(),
         ...(activityFetched ? [fetchActivity()] : []),
       ])
     } catch (err) {
@@ -776,8 +781,12 @@ export default function GroupDetail() {
     try {
       const { data } = await axios.patch(`/expenses/${expense._id}/splits/${user._id}/acknowledge`)
       setExpenses(prev => prev.map(item => item._id === data._id ? data : item))
+      await fetchMemberScores()
     } catch (error) {
-      setExpenseAcknowledgeError(error.response?.data?.message || 'Unable to acknowledge this share right now.')
+      setExpenseAcknowledgeError({
+        expenseId: expense._id,
+        message: error.response?.data?.message || 'Unable to acknowledge this share right now.',
+      })
     } finally {
       setAcknowledgingSplitId(null)
     }
@@ -797,6 +806,7 @@ export default function GroupDetail() {
     try {
       const { data } = await axios.post(`/groups/${id}/members`, { email })
       setGroup(data)
+      await fetchMemberScores(data.members)
       setMemberEmail('')
       setShowAddMember(false)
       if (activityFetched) await fetchActivity()
@@ -833,6 +843,7 @@ export default function GroupDetail() {
       setDeleteExpenseError('')
       await Promise.all([
         fetchSettlements(),
+        fetchMemberScores(),
         ...(activityFetched ? [fetchActivity()] : []),
       ])
     } catch (err) {
@@ -873,6 +884,7 @@ export default function GroupDetail() {
     try {
       const { data } = await axios.delete(`/groups/${id}/members/${memberId}`)
       setGroup(data)
+      await fetchMemberScores(data.members)
       setMemberToRemove(null)
       if (activityFetched) await fetchActivity()
     } catch (err) {
@@ -959,17 +971,23 @@ export default function GroupDetail() {
     socket.emit('join_group', id)
     joinGroup(id)
 
-    // Expense events
+    const refreshScoresFromSocket = () => {
+      void memberScoreRefreshRef.current?.()
+    }
+
+    // Expense events update both the ledger view and member Trust Scores.
     const onExpenseAdded = (expense) => {
       setNow(Date.now())
       setExpenses(prev => prev.some(item => item._id === expense._id)
         ? prev.map(item => item._id === expense._id ? expense : item)
         : [expense, ...prev])
       fetchSettlements()
+      refreshScoresFromSocket()
     }
     const onExpenseDeleted = ({ expenseId }) => {
       setExpenses(prev => prev.filter(e => e._id !== expenseId))
       fetchSettlements()
+      refreshScoresFromSocket()
     }
     const onExpenseUpdated = (updatedExpense) => {
       setNow(Date.now())
@@ -977,12 +995,29 @@ export default function GroupDetail() {
         expense._id === updatedExpense._id ? updatedExpense : expense
       ))
       fetchSettlements()
+      refreshScoresFromSocket()
     }
 
-    // Settlement events — refresh smart settlement widget
-    const onSettlementDone      = () => fetchSettlements()
-    const onSettlementUndone    = () => fetchSettlements()
-    const onSettlementRequested = () => fetchSettlements()
+    // Settlement and schedule lifecycle events can change score eligibility,
+    // repayment reliability, or an active overdue penalty.
+    const onSettlementDone = () => { fetchSettlements(); refreshScoresFromSocket() }
+    const onSettlementUndone = () => { fetchSettlements(); refreshScoresFromSocket() }
+    const onSettlementRequested = () => { fetchSettlements(); refreshScoresFromSocket() }
+    const onScheduleChanged = () => { fetchSettlements(); refreshScoresFromSocket() }
+    const onTrustScoreUpdated = () => refreshScoresFromSocket()
+    const onGroupMembersUpdated = async () => {
+      try {
+        const { data } = await axios.get(`/groups/${id}`);
+        setGroup(data);
+        await fetchMemberScores(data?.members);
+      } catch (error) {
+        // A removed member no longer has access to this group's leaderboard.
+        if (error.response?.status === 403 || error.response?.status === 404) {
+          navigate('/dashboard');
+        }
+      }
+    }
+    const onGroupDeleted = () => navigate('/dashboard')
     const onMessageCreated = (message) => {
       setMessages(prev => {
         if (prev.some(m => m._id === message._id)) return prev;
@@ -1007,6 +1042,12 @@ export default function GroupDetail() {
     socket.on('settlement_done',              onSettlementDone)
     socket.on('settlement_undone',            onSettlementUndone)
     socket.on('settlement_requested',         onSettlementRequested)
+    socket.on('schedule_accepted',             onScheduleChanged)
+    socket.on('schedule_cancelled',            onScheduleChanged)
+    socket.on('schedule_completed',            onScheduleChanged)
+    socket.on('trust_score_updated',           onTrustScoreUpdated)
+    socket.on('group_members_updated',         onGroupMembersUpdated)
+    socket.on('group_deleted',                onGroupDeleted)
     socket.on('message_created',              onMessageCreated)
 
     return () => {
@@ -1017,6 +1058,12 @@ export default function GroupDetail() {
       socket.off('settlement_done',              onSettlementDone)
       socket.off('settlement_undone',            onSettlementUndone)
       socket.off('settlement_requested',         onSettlementRequested)
+      socket.off('schedule_accepted',             onScheduleChanged)
+      socket.off('schedule_cancelled',            onScheduleChanged)
+      socket.off('schedule_completed',            onScheduleChanged)
+      socket.off('trust_score_updated',           onTrustScoreUpdated)
+      socket.off('group_members_updated',         onGroupMembersUpdated)
+      socket.off('group_deleted',                onGroupDeleted)
       socket.off('message_created',              onMessageCreated)
       socket.disconnect()
       socketRef.current = null
@@ -1482,6 +1529,11 @@ export default function GroupDetail() {
                                   </div>
 
                                   {/* Split details */}
+                                  {expenseAcknowledgeError?.expenseId === expense._id && (
+                                    <p role="alert" className="mt-3 rounded-xl border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-[10px] font-semibold text-rose-300">
+                                      {expenseAcknowledgeError.message}
+                                    </p>
+                                  )}
                                   <div className="border-t border-white/5 pt-3.5">
                                     <p className="text-[9px] font-bold text-on-surface-variant uppercase tracking-wider mb-2">Split Details</p>
                                     <div className="flex flex-wrap gap-2">
@@ -2298,6 +2350,21 @@ export default function GroupDetail() {
                               }
                             })()}
                           </div>
+                          {(scoreData?.status === "ready" || scoreData?.status === "new") && scoreData.deductions?.length > 0 && (
+                            <p
+                              className="mt-1 text-[9px] font-semibold text-rose-400 leading-snug"
+                              title={scoreData.deductions.map((item) => `${item.label}: -${item.points} pts. ${item.description}`).join("\n")}
+                            >
+                              {scoreData.status === "new" ? "Pending penalty: " : "Penalty: "}
+                              −{scoreData.deductions.reduce((total, item) => total + item.points, 0)} pts · {scoreData.deductions.map((item) => item.label).join(", ")}
+                            </p>
+                          )}
+                          {(scoreData?.status === "ready" || scoreData?.status === "new") && scoreData.bonuses?.length > 0 && (
+                            <p className="mt-1 text-[9px] font-semibold text-emerald-400 leading-snug">
+                              {scoreData.status === "new" ? "Pending bonus: " : "Bonus: "}
+                              +{scoreData.bonuses.reduce((total, item) => total + item.points, 0)} pts · {scoreData.bonuses.map((item) => item.label).join(", ")}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 flex-shrink-0">

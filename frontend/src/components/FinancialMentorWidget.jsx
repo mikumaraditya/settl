@@ -1,12 +1,14 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import axios from '../api/axios';
 import { useAuth } from '../context/AuthContext';
+import { useNotifications } from '../context/NotificationContext';
 import { MENTOR_NAME } from '../constants/mentor';
 import MentorChat from './MentorChat';
 import MentorOnboardingModal from './MentorOnboardingModal';
 
 export default function FinancialMentorWidget() {
   const { user } = useAuth();
+  const { trustScoreVersion } = useNotifications();
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('chat'); // 'chat' or 'report'
   const [mentor, setMentor] = useState(null);
@@ -32,6 +34,7 @@ export default function FinancialMentorWidget() {
   const menuRef = useRef(null);
   const chatRef = useRef(null);
   const previousFocusRef = useRef(null);
+  const lastFetchedScoreVersionRef = useRef(-1);
 
   const getScoreBandStyle = (band) => {
     switch (band) {
@@ -205,12 +208,9 @@ export default function FinancialMentorWidget() {
 
   const handleSwitchTab = (tab) => {
     setActiveTab(tab);
-    if (tab === 'report' && !hasFetched) {
-      fetchMentor();
-    }
   };
 
-  const fetchMentor = async (force = false) => {
+  const fetchMentor = useCallback(async (force = false) => {
     setLoading(true);
     setError('');
     try {
@@ -219,12 +219,24 @@ export default function FinancialMentorWidget() {
 
       setMentor(data);
       setHasFetched(true);
+      lastFetchedScoreVersionRef.current = trustScoreVersion;
     } catch (err) {
       setError(err.response?.data?.message || 'Your mentor report is unavailable right now.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [trustScoreVersion]);
+
+  // Keep Finn's Trust Score report synchronized with score events. The version
+  // check also catches up when the panel was closed during a score change.
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'report') return;
+    if (!hasFetched || lastFetchedScoreVersionRef.current !== trustScoreVersion) {
+      // Trust Score reads must not rely on a process-local mentor cache: an
+      // update may have been written by another backend instance.
+      void fetchMentor(true);
+    }
+  }, [isOpen, activeTab, hasFetched, trustScoreVersion, fetchMentor]);
 
   if (!user) return null;
 
@@ -491,6 +503,28 @@ export default function FinancialMentorWidget() {
                       </div>
                     )}
                   </div>
+                  {(mentor?.deductions?.length > 0 || mentor?.bonuses?.length > 0) && (
+                    <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-3.5 flex flex-col gap-2">
+                      <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                        Adjustments being tracked
+                      </p>
+                      {mentor?.deductions?.map((item) => (
+                        <div key={item.key} className="flex items-start justify-between gap-3 text-xs">
+                          <span className="text-slate-600 dark:text-slate-300">{item.label}</span>
+                          <span className="shrink-0 font-extrabold text-rose-500">−{item.points} pts</span>
+                        </div>
+                      ))}
+                      {mentor?.bonuses?.map((item) => (
+                        <div key={item.key} className="flex items-start justify-between gap-3 text-xs">
+                          <span className="text-slate-600 dark:text-slate-300">{item.label}</span>
+                          <span className="shrink-0 font-extrabold text-emerald-500">+{item.points} pts</span>
+                        </div>
+                      ))}
+                      <p className="text-[10px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        These adjustments are tracked now and will be included when your Trust Score unlocks.
+                      </p>
+                    </div>
+                  )}
                 </div>
               ) : (
                 /* Eligible Score View */
@@ -633,19 +667,20 @@ export default function FinancialMentorWidget() {
                       {mentor?.signalBreakdown && mentor.signalBreakdown.length > 0 ? (
                         <div className="flex flex-col gap-2.5">
                           {mentor.signalBreakdown.map((sig, idx) => {
-                            const isDispute = sig.key === 'reliabilityIncidents';
+                            const isPenalty = Number(sig.penaltyApplied) > 0;
+                            const isBonus = Number(sig.bonusApplied) > 0;
                             const val = sig.value;
-                            const barColor = isDispute
-                              ? sig.penaltyApplied > 0
-                                ? 'bg-rose-500'
-                                : 'bg-emerald-500'
-                              : val >= 80
-                              ? 'bg-emerald-500'
-                              : val >= 60
-                              ? 'bg-indigo-500'
-                              : val >= 40
-                              ? 'bg-amber-500'
-                              : 'bg-rose-500';
+                            const barColor = isPenalty
+                              ? 'bg-rose-500'
+                              : isBonus
+                                ? 'bg-emerald-500'
+                                : val >= 80
+                                  ? 'bg-emerald-500'
+                                  : val >= 60
+                                    ? 'bg-indigo-500'
+                                    : val >= 40
+                                      ? 'bg-amber-500'
+                                      : 'bg-rose-500';
 
                             return (
                               <div
@@ -669,7 +704,7 @@ export default function FinancialMentorWidget() {
                                     )}
                                   </div>
                                   <span className="text-xs font-extrabold text-slate-900 dark:text-white tabular-nums">
-                                    {isDispute && sig.penaltyApplied > 0 ? `-${sig.penaltyApplied} pts` : `${val}/100`}
+                                    {isPenalty ? `-${sig.penaltyApplied} pts` : isBonus ? `+${sig.bonusApplied} pts` : `${val}/100`}
                                   </span>
                                 </div>
 

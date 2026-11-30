@@ -1,4 +1,5 @@
 import express from "express";
+import mongoose from "mongoose";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -8,14 +9,18 @@ import Settlement from "../models/Settlement.js";
 import SettlementSchedule from "../models/SettlementSchedule.js";
 import protect from "../middleware/auth.js";
 import requireVerified from "../middleware/requireVerified.js";
-import { computeMentorReport, computeWhatIfProjection, getIsoWeekKey } from "../utils/financialMentor.js";
+import { computeWhatIfProjection, getIsoWeekKey } from "../utils/financialMentor.js";
 import { getUserFinancialSummary } from "../services/mentorTools.js";
-import ActivityLog from "../models/ActivityLog.js";
+import {
+  getOverdueRepaymentSchedules,
+  getTrustScoreForUser,
+} from "../services/trustScoreService.js";
+export { getOverdueRepaymentSchedules, getTrustScoreForUser };
 import ScoreHistory from "../models/ScoreHistory.js";
 import UserFinancialProfile from "../models/UserFinancialProfile.js";
-import mongoose from "mongoose";
 import rateLimit from "express-rate-limit";
 import { createRateLimitStore } from "../config/rateLimitStore.js";
+import { getIO } from "../socket.js";
 
 const router = express.Router();
 
@@ -59,37 +64,6 @@ export function clearInsightCaches(userIds) {
 }
 
 const round = (value) => Math.round(value * 100) / 100;
-
-const getDateInTimeZone = (timeZone, now = new Date()) => {
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: typeof timeZone === "string" && timeZone.length <= 64 ? timeZone : "UTC",
-      year: "numeric", month: "2-digit", day: "2-digit",
-    }).formatToParts(now);
-    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-    return `${values.year}-${values.month}-${values.day}`;
-  } catch {
-    return now.toISOString().slice(0, 10);
-  }
-};
-export const getOverdueRepaymentSchedules = (schedules = [], now = new Date()) => {
-  const referenceDate = now instanceof Date ? now : new Date(now);
-  if (Number.isNaN(referenceDate.getTime())) return [];
-  return schedules.reduce((overdue, schedule) => {
-    if (!schedule?.dueDate) return overdue;
-    const dueDate = new Date(schedule.dueDate);
-    // Ignore invalid dates rather than throwing during Trust Score requests.
-    if (Number.isNaN(dueDate.getTime())) return overdue;
-    const dueDateOnly = dueDate.toISOString().slice(0, 10);
-    const todayDateOnly = getDateInTimeZone(schedule.timeZone, referenceDate);
-    if (dueDateOnly >= todayDateOnly) return overdue;
-    const dueDay = Date.parse(`${dueDateOnly}T00:00:00.000Z`);
-    const todayDay = Date.parse(`${todayDateOnly}T00:00:00.000Z`);
-    const overdueDays = Math.floor((todayDay - dueDay) / 86400000);
-    overdue.push({ ...schedule, overdueDays });
-    return overdue;
-  }, []);
-};
 
 const fallbackMentorCopy = (score, scoreBand, signalBreakdown, scoreTrend = null, whatIf = null) => {
   let explanation = `Your Trust Score is ${score}/100, placing you in the '${scoreBand}' category.`;
@@ -141,69 +115,144 @@ export const getMentorCopy = async (score, scoreBand, signalBreakdown, observati
   return fallbackMentorCopy(score, scoreBand, signalBreakdown, scoreTrend, whatIf);
 };
 
-export async function getTrustScoreForUser(userId) {
-  const groups = await Group.find({ "members.user": userId }).select("name").lean();
-  const groupIds = groups.map((group) => group._id);
-  if (groupIds.length === 0) {
-    return { status: "not_enough_data", score: null, scoreBand: "N/A" };
+async function broadcastTrustScoreUpdated(userKey) {
+  clearInsightCaches([userKey]);
+  try {
+    const io = getIO();
+    const payload = { userId: userKey };
+    // Always notify the member's private room. This also reaches someone who
+    // just left their final group and therefore has no group room to receive a
+    // score-availability change.
+    io?.to(`user:${userKey}`)?.emit("trust_score_updated", payload);
+    const groups = await Group.find({ "members.user": userKey }).select("_id").lean();
+    for (const group of groups) {
+      io?.to(group._id.toString())?.emit("trust_score_updated", payload);
+    }
+  } catch (emitError) {
+    console.warn("Trust Score update broadcast failed:", emitError.message);
+  }
+}
+
+/**
+ * Persist an idempotent Trust Score checkpoint after a financial event or a
+ * time-based penalty transition. The score itself is always recomputed from
+ * the authoritative financial records; this ledger stores the before/after
+ * delta and a human-readable reason, not a second source of truth.
+ */
+export async function recordTrustScoreSnapshot(userId, { eventId, reason, createdAt = new Date() } = {}) {
+  if (!userId || typeof eventId !== "string" || !eventId.trim()) return null;
+
+  const userKey = String(userId);
+  const stableEventId = eventId.trim().slice(0, 180);
+  const existing = await ScoreHistory.findOne({
+    user: userKey,
+    eventType: "score_adjustment",
+    eventId: stableEventId,
+  }).lean();
+  if (existing) {
+    // A retry may land on a different application instance with its own
+    // process-local caches. Invalidate locally and rebroadcast so connected
+    // surfaces still refresh even when another worker stored the ledger row.
+    await broadcastTrustScoreUpdated(userKey);
+    return existing;
   }
 
-  const [expenses, settlements, rejections, acceptedSchedules] = await Promise.all([
-    Expense.find({
-      group: { $in: groupIds },
-      $or: [{ "splits.user": userId }, { paidBy: userId }],
-    })
-      .select("description amount category group splits splitType paidBy createdAt")
-      .lean(),
-    Settlement.find({ group: { $in: groupIds }, from: userId })
-      .select("status amount group createdAt updatedAt")
-      .lean(),
-    ActivityLog.find({
-      type: "settlement_rejected",
-      "meta.fromId": { $in: [String(userId), new mongoose.Types.ObjectId(userId)] },
-      group: { $in: groupIds },
-    })
-      .select("createdAt")
-      .lean(),
-    SettlementSchedule.find({ group: { $in: groupIds }, from: userId, status: "accepted", active: true })
-      .select("dueDate timeZone")
-      .lean(),
-  ]);
-  const overdueSchedules = getOverdueRepaymentSchedules(acceptedSchedules);
+  const snapshot = await getTrustScoreForUser(userKey);
+  if (snapshot.status !== "ready" || !Number.isFinite(snapshot.score)) {
+    // A member can lose score eligibility when leaving their last group. Store
+    // that transition as a non-numeric signal so clients discard stale scores.
+    if (!["new", "not_enough_data"].includes(snapshot.status)) return null;
 
-  const groupNames = new Map(groups.map((group) => [group._id.toString(), group.name]));
-  const personalExpenses = expenses
-    .map((expense) => {
-      const share = expense.splits.find((split) => split.user.toString() === userId);
-      return {
-        ...expense,
-        personalShare: Number(share?.amount || 0),
-        isPaidByUser: expense.paidBy ? expense.paidBy.toString() === userId : false,
-        groupName: groupNames.get(expense.group.toString()) || "a group",
-      };
-    })
-    .filter((expense) => expense.personalShare > 0 || expense.isPaidByUser);
+    const existingSignal = await ScoreHistory.findOne({
+      user: userKey,
+      eventType: "score_signal",
+      eventId: stableEventId,
+    }).lean();
+    if (existingSignal) {
+      await broadcastTrustScoreUpdated(userKey);
+      return existingSignal;
+    }
 
-  const activeMonths = new Set(personalExpenses.map((expense) => expense.createdAt.toISOString().slice(0, 7)));
-  if (personalExpenses.length < 3 || activeMonths.size < 2) {
-    return {
-      status: "new",
-      // A trust score needs enough history to be comparable. Never rank a new
-      // member at 100 simply because we have not observed their activity yet.
-      score: null,
-      scoreBand: "New",
-      activity: { expenses: personalExpenses.length, activeMonths: activeMonths.size, settlements: settlements.length, groups: groups.length },
-    };
+    try {
+      const signalEntry = await ScoreHistory.create({
+        user: userKey,
+        score: null,
+        delta: 0,
+        reason: [
+          typeof reason === "string" ? reason.trim() : "",
+          snapshot.status === "not_enough_data"
+            ? "Trust Score is unavailable because you are no longer a member of any group"
+            : "Adjustment tracked while building enough history for a numerical Trust Score",
+        ].filter(Boolean).join(" — "),
+        eventType: "score_signal",
+        eventId: stableEventId,
+        createdAt,
+      });
+      // New members also need live updates when a time-based deduction changes.
+      await broadcastTrustScoreUpdated(userKey);
+      return signalEntry;
+    } catch (error) {
+      if (error?.code === 11000) {
+        const existingEntry = await ScoreHistory.findOne({
+          user: userKey,
+          eventType: "score_signal",
+          eventId: stableEventId,
+        }).lean();
+        await broadcastTrustScoreUpdated(userKey);
+        return existingEntry;
+      }
+      throw error;
+    }
   }
 
-  const report = computeMentorReport(settlements, personalExpenses, rejections, overdueSchedules);
-  return {
-    status: "ready",
-    score: report.score,
-    scoreBand: report.scoreBand,
-    overdueRepaymentCount: report.signals.overdueRepaymentCount,
-    overduePenaltyPoints: report.signals.overduePenaltyPoints,
-  };
+  // Signal-only rows are not numeric snapshots and must never affect a later
+  // score delta or the visible numeric history timeline.
+  const latest = await ScoreHistory.findOne({
+    user: userKey,
+    eventType: { $ne: "score_signal" },
+  })
+    .sort({ createdAt: -1, _id: -1 })
+    .lean();
+  const delta = latest ? snapshot.score - latest.score : 0;
+  const changeText = delta > 0
+    ? `Trust Score increased by ${delta} point${delta === 1 ? "" : "s"}`
+    : delta < 0
+      ? `Trust Score decreased by ${Math.abs(delta)} point${delta === -1 ? "" : "s"}`
+      : "Trust Score unchanged";
+  const entryReason = [typeof reason === "string" ? reason.trim() : "", changeText].filter(Boolean).join(" — ");
+
+  try {
+    const entry = await ScoreHistory.create({
+      user: userKey,
+      score: snapshot.score,
+      delta,
+      reason: entryReason,
+      eventType: "score_adjustment",
+      eventId: stableEventId,
+      createdAt,
+    });
+    await broadcastTrustScoreUpdated(userKey);
+    return entry;
+  } catch (error) {
+    // A duplicate means another request/worker already recorded this event.
+    if (error?.code === 11000) {
+      const existingEntry = await ScoreHistory.findOne({
+        user: userKey,
+        eventType: "score_adjustment",
+        eventId: stableEventId,
+      }).lean();
+      await broadcastTrustScoreUpdated(userKey);
+      return existingEntry;
+    }
+    throw error;
+  }
+}
+
+export async function recordTrustScoreSnapshots(userIds, eventId, reason) {
+  const uniqueUserIds = [...new Set((userIds || []).filter(Boolean).map(String))];
+  return Promise.all(uniqueUserIds.map((userId) =>
+    recordTrustScoreSnapshot(userId, { eventId, reason })
+  ));
 }
 
 // Rate limiter for trust-score — much higher than /mentor (no Gemini cost),
@@ -216,9 +265,66 @@ const trustScoreRateLimiter = rateLimit({
   message: { message: "Too many requests, please slow down." },
 });
 
+// Fetch every visible leaderboard score in one authorized request. Batch the
+// calculations to avoid opening an unbounded number of MongoDB queries at once.
+router.get("/trust-score/group/:groupId", protect, requireVerified, trustScoreRateLimiter, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.groupId)) {
+      return res.status(400).json({ message: "Invalid group id." });
+    }
+    const group = await Group.findById(req.params.groupId).select("members").lean();
+    if (!group) return res.status(404).json({ message: "Group not found." });
+    const memberIds = [...new Set((group.members || []).map((member) => member.user?.toString?.()).filter(Boolean))];
+    if (!memberIds.includes(req.user.id)) {
+      return res.status(403).json({ message: "You are not a member of this group." });
+    }
+
+    const bypassCache = req.query.bypassCache === "true";
+    const scores = {};
+    const batchSize = 10;
+    for (let offset = 0; offset < memberIds.length; offset += batchSize) {
+      const batch = memberIds.slice(offset, offset + batchSize);
+      const results = await Promise.all(batch.map(async (memberId) => {
+        const cacheKey = String(memberId);
+        const cached = trustScoreCache.get(cacheKey);
+        if (!bypassCache && cached && cached.expiresAt > Date.now()) {
+          return [memberId, cached.data];
+        }
+
+        try {
+          const startedGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
+          const result = await getTrustScoreForUser(memberId);
+          const currentGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
+          if (shouldStoreTrustScoreCacheResult(startedGeneration, currentGeneration)) {
+            trustScoreCache.set(cacheKey, {
+              data: result,
+              expiresAt: Date.now() + TRUST_SCORE_CACHE_TTL_MS,
+            });
+          }
+          return [memberId, result];
+        } catch (scoreError) {
+          console.warn(`Group leaderboard score failed for ${memberId}:`, scoreError.message);
+          return [memberId, null];
+        }
+      }));
+      for (const [memberId, score] of results) {
+        if (score) scores[memberId] = score;
+      }
+    }
+
+    return res.json({ scores });
+  } catch (error) {
+    console.error("Error fetching group Trust Scores:", error);
+    return res.status(500).json({ message: "Unable to load group Trust Scores." });
+  }
+});
+
 router.get("/trust-score/:userId", protect, requireVerified, trustScoreRateLimiter, async (req, res) => {
   try {
     const targetUserId = req.params.userId;
+    if (!mongoose.isValidObjectId(targetUserId)) {
+      return res.status(400).json({ message: "Invalid user id." });
+    }
 
     // Access-control runs on every request, even cache hits.
     // This ensures a user who leaves a shared group loses access immediately
@@ -232,15 +338,18 @@ router.get("/trust-score/:userId", protect, requireVerified, trustScoreRateLimit
       }
     }
 
-    // Serve from cache if still fresh
+    // A caller that just received a financial-event socket update can bypass
+    // process-local cache state. This matters when requests are routed across
+    // multiple app instances, where another instance cannot evict this Map.
+    const bypassCache = req.query.bypassCache === "true";
     const cacheKey = String(targetUserId);
     const cached = trustScoreCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (!bypassCache && cached && cached.expiresAt > Date.now()) {
       return res.json(cached.data);
     }
 
-    // Compute fresh and cache. Mutations can invalidate while this request is
-    // in-flight, so only store if the generation remains unchanged.
+    // Mutations can invalidate while this request is in-flight, so only store
+    // ordinary cacheable reads when the generation remains unchanged.
     const startedGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
     const result = await getTrustScoreForUser(targetUserId);
     const currentGeneration = trustScoreCacheGeneration.get(cacheKey) || 0;
@@ -289,8 +398,10 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       Settlement.find({ group: { $in: groupIds }, from: req.user.id })
         .select("status amount group createdAt updatedAt")
         .lean(),
-      ActivityLog.find({ type: 'settlement_rejected', 'meta.fromId': { $in: [String(req.user.id), new mongoose.Types.ObjectId(req.user.id)] }, group: { $in: groupIds } })
-        .select("createdAt")
+      // Read receiver rejections from the payment record, not from a
+      // best-effort ActivityLog entry, so score deductions cannot be skipped.
+      Settlement.find({ group: { $in: groupIds }, from: req.user.id, status: "rejected" })
+        .select("createdAt updatedAt")
         .lean(),
       Settlement.find({
         group: { $in: groupIds },
@@ -302,7 +413,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
         .sort({ createdAt: -1 })
         .limit(10)
         .lean(),
-      ScoreHistory.find({ user: req.user.id })
+      ScoreHistory.find({ user: req.user.id, eventType: { $ne: "score_signal" } })
         .sort({ createdAt: -1 })
         .limit(10)
         .lean(),
@@ -355,17 +466,37 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       createdAt: h.createdAt,
     }));
     const personalExpenses = expenses.map((expense) => {
-      const share = expense.splits.find((split) => split.user.toString() === req.user.id);
+      const share = (expense.splits || []).find((split) => split.user?.toString?.() === req.user.id);
       return {
         ...expense,
         personalShare: Number(share?.amount || 0),
         isPaidByUser: expense.paidBy ? expense.paidBy.toString() === req.user.id : false,
         groupName: groupNames.get(expense.group.toString()) || "a group"
       };
-    }).filter((expense) => expense.personalShare > 0 || expense.isPaidByUser);
+    }).filter((expense) =>
+      (expense.personalShare > 0 || expense.isPaidByUser) &&
+      expense.createdAt &&
+      !Number.isNaN(new Date(expense.createdAt).getTime()),
+    );
 
-    const activeMonths = new Set(personalExpenses.map((expense) => expense.createdAt.toISOString().slice(0, 7)));
-    if (personalExpenses.length < 3 || activeMonths.size < 2) {
+    const activeMonths = new Set(personalExpenses.map((expense) => new Date(expense.createdAt).toISOString().slice(0, 7)));
+    // The full mentor report and all score surfaces consume the same canonical
+    // result. Local expense/settlement queries below are only for explanatory
+    // observations, commitments, and projections.
+    const trustScore = await getTrustScoreForUser(req.user.id);
+    const report = {
+      score: trustScore.score,
+      scoreBand: trustScore.scoreBand,
+      scoreBandSummary: trustScore.scoreBandSummary,
+      signalBreakdown: trustScore.signalBreakdown || [],
+      signals: trustScore.signals || {},
+      primaryFocus: trustScore.primaryFocus,
+    };
+    const adjustments = {
+      deductions: trustScore.deductions || [],
+      bonuses: trustScore.bonuses || [],
+    };
+    if (trustScore.status === "new") {
       const data = {
         status: "new",
         score: null,
@@ -378,6 +509,9 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
         ],
         observations: [],
         signalBreakdown: [],
+        ...adjustments,
+        overdueRepaymentCount: report.signals.overdueRepaymentCount,
+        overduePenaltyPoints: report.signals.overduePenaltyPoints,
         activity: {
           expenses: personalExpenses.length,
           activeMonths: activeMonths.size,
@@ -394,9 +528,6 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       mentorCache.set(req.user.id, { data, expiresAt: Date.now() + MENTOR_CACHE_TTL_MS });
       return res.json(data);
     }
-
-    // Call computeMentorReport utility
-    const report = computeMentorReport(settlements, personalExpenses, rejections, overdueSchedules);
 
     const totalPersonalShare = personalExpenses.reduce((sum, e) => sum + e.personalShare, 0);
     const totalFrontedAmount = personalExpenses.filter(e => e.isPaidByUser).reduce((sum, e) => sum + e.amount, 0);
@@ -423,7 +554,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
 
     // 3. Reliability
     if (report.signals.overdueRepaymentCount > 0) {
-      observations.push(`${report.signals.overdueRepaymentCount} accepted repayment(s) are overdue. Your Trust Score includes a ${report.signals.overduePenaltyPoints}-point missed-deadline deduction until the receiver confirms payment.`);
+      observations.push(`${report.signals.overdueRepaymentCount} accepted repayment(s) are overdue. Your Trust Score includes a ${report.signals.overduePenaltyPoints}-point missed-deadline deduction until you record the payment as sent.`);
     }
     const rejectionsCount = report.signals.rejectionsCount || 0;
     const totalSettlements = report.signals.totalSettlements || 0;
@@ -442,28 +573,43 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       const latestEntry = historyRecords && historyRecords.length > 0 ? historyRecords[0] : null;
       if (latestEntry) {
         const daysAgo = Math.max(0, Math.round((Date.now() - new Date(latestEntry.createdAt).getTime()) / (1000 * 60 * 60 * 24)));
-        const delta = report.score - latestEntry.score;
+        // Event-driven checkpoints already store the actual delta. When the live
+        // calculation matches that checkpoint, keep its movement visible rather
+        // than replacing the trend with a misleading 0-point difference.
+        const scoreMatchesLatest = Number(latestEntry.score) === report.score;
+        const storedDelta = Number.isFinite(Number(latestEntry.delta)) ? Number(latestEntry.delta) : 0;
+        const delta = scoreMatchesLatest && latestEntry.eventType === "score_adjustment"
+          ? storedDelta
+          : report.score - latestEntry.score;
+        const previousScore = scoreMatchesLatest && latestEntry.eventType === "score_adjustment"
+          ? report.score - delta
+          : latestEntry.score;
         scoreTrend = {
           delta,
-          previousScore: latestEntry.score,
+          previousScore,
           daysAgo,
         };
 
-        // Only insert if score changed or > 7 days passed since last checkpoint
+        // Only insert if score changed or > 7 days passed since last checkpoint.
         if (latestEntry.score !== report.score || daysAgo >= 7) {
+          const penalties = report.signalBreakdown
+            .filter((signal) => Number(signal.penaltyApplied) > 0)
+            .map((signal) => `${signal.label} (-${signal.penaltyApplied} pts)`);
+          const bonuses = report.signalBreakdown
+            .filter((signal) => Number(signal.bonusApplied) > 0)
+            .map((signal) => `${signal.label} (+${signal.bonusApplied} pts)`);
           const reason = delta > 0
-            ? `Score improved by +${delta} pt${delta !== 1 ? 's' : ''} through verified on-time payments`
+            ? `Trust Score improved by +${delta} pt${delta !== 1 ? "s" : ""}${bonuses.length ? `: ${bonuses.join(", ")}` : " through improved repayment and contribution activity"}`
             : delta < 0
-            ? `Score adjusted by ${delta} pt${delta !== -1 ? 's' : ''} due to pending delay or dispute`
-            : `Weekly health check verification`;
+              ? `Trust Score decreased by ${Math.abs(delta)} pt${delta !== -1 ? "s" : ""}${penalties.length ? `: ${penalties.join(", ")}` : " due to changes in recent repayment activity"}`
+              : "Weekly Trust Score verification";
 
           const eventType = delta !== 0 ? "score_adjustment" : "weekly_snapshot";
-          // Stable UTC ISO-week event keys make weekly snapshots idempotent
-          // across concurrent mentor requests.
-          let eventId = null;
-          if (eventType === "weekly_snapshot") {
-            eventId = `weekly_snapshot:${getIsoWeekKey(new Date())}`;
-          }
+          // Concurrent refreshes seeing the same previous score use the same
+          // event key; sequential changes have a new previous-entry identity.
+          const eventId = eventType === "weekly_snapshot"
+            ? `weekly_snapshot:${getIsoWeekKey(new Date())}`
+            : `score_adjustment:${latestEntry._id}:${report.score}`;
 
           const newlyCreated = await ScoreHistory.create({
             user: req.user.id,
@@ -490,6 +636,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
           delta: 0,
           reason: "Initial baseline score recorded",
           eventType: "initial_baseline",
+          eventId: "initial_baseline",
           createdAt: new Date(),
         });
         recentHistory.unshift({
@@ -513,11 +660,16 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       : null;
 
     // --- Why Facts ---
-    // Plain-language facts derived from observation data, suitable for display in the widget.
-    // Only include a fact when it's actually informative (skip zero-pending, skip if no settlements).
-    const pendingSettlementsCount = settlements.filter(s => s.status === "pending").length;
-    const confirmedSettlementsCount = settlements.filter(s => !s.status || s.status === "confirmed").length;
-    const totalSettlementsForWhy = settlements.length;
+    // Keep explanatory confirmation rates aligned with the score calculation:
+    // cancelled and rejected attempts are not repayment-reliability activity.
+    const eligibleSettlements = settlements.filter(
+      (settlement) => !["cancelled", "rejected"].includes(settlement.status),
+    );
+    const pendingSettlementsCount = eligibleSettlements.filter((s) => s.status === "pending").length;
+    const confirmedSettlementsCount = eligibleSettlements.filter(
+      (s) => !s.status || s.status === "confirmed",
+    ).length;
+    const totalSettlementsForWhy = eligibleSettlements.length;
     const onTimePercent = totalSettlementsForWhy > 0
       ? Math.round((confirmedSettlementsCount / totalSettlementsForWhy) * 100)
       : null;
@@ -542,7 +694,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       whyFacts.push({
         icon: onTimePercent >= 80 ? "check_circle" : "warning",
         sentiment: onTimePercent >= 80 ? "good" : "warning",
-        text: `${onTimePercent}% of your payments were confirmed on time`,
+        text: `${onTimePercent}% of your repayment requests were confirmed by the receiver`,
       });
     }
     // Upfront contribution — show if >= 3 expenses

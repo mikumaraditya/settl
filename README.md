@@ -206,13 +206,13 @@ A user does not receive a numerical score immediately upon signing up. To preven
 1. **At least 3 involved expenses** (`splits.user === userId` or `paidBy === userId` with share > 0).
 2. **Activity spanning at least 2 distinct calendar months**.
 
-If a user has not met these thresholds, the backend returns `status: "new"` with `score: null` and `scoreBand: "New"`. The UI renders a transparent progress card showing exact remaining requirements (e.g., *1/3 expenses, 1/2 active months*).
+If a user has not met these thresholds, the backend returns `status: "new"` with `score: null` and `scoreBand: "New"`. The UI renders a transparent progress card showing exact remaining requirements (e.g., *1/3 expenses, 1/2 active months*). A numerical score is not displayed early, but already-earned deductions (such as disputed repayments or overdue accepted schedules) and eligible upfront bonuses remain visible as **pending adjustments** until enough history exists.
 
 ### Scoring Dimensions and Current Weights
 
 Once eligible, the score is calculated by `computeMentorReport()` in [`backend/src/utils/financialMentor.js`](backend/src/utils/financialMentor.js):
 
-$$\text{Raw Score} = \sum_{d \in \text{Qualifying}} \left( \frac{W_d}{\sum W_q} \times S_d \right) - \text{Dispute Penalty}$$
+$\text{Score} = \operatorname{clamp}\left(\operatorname{round}\left[\sum_{d \in \text{Qualifying}} \left(\frac{W_d}{\sum W_q} \times S_d\right) - \text{Dispute Penalty} - \text{Overdue Penalty} + \text{Upfront Bonus}\right], 0, 100\right)$
 
 | Dimension | Default Weight | Qualification Criteria | Description & Formula |
 | :--- | :--- | :--- | :--- |
@@ -220,7 +220,7 @@ $$\text{Raw Score} = \sum_{d \in \text{Qualifying}} \left( \frac{W_d}{\sum W_q} 
 | **Upfront Contribution** | **35%** (`0.35`) | $\ge 3$ involved expenses | Recency-weighted ratio of group expenses paid upfront by the user vs total involved expenses. |
 | **Spending Consistency** | **15%** (`0.15`) | $\ge 3$ active calendar months | Month-to-month spending stability based on coefficient of variation ($1 - \frac{\sigma}{\mu}$), scaled by a confidence factor ($0.6\text{–}1.0$) for equal vs custom splits. |
 
-Accepted repayment schedules that remain unpaid after their due date add a temporary penalty of **10 points per overdue repayment, capped at 30 points**. The deduction is removed when the receiver confirms payment. A payment already marked as sent and awaiting receiver confirmation is not treated as overdue.
+Accepted repayment schedules that remain unpaid after their due date add a time-based deduction to the payer's score. The individual deduction is **1 point on Day 1, 2 points on Days 2–3, 3 points on Days 4–7, 7 points on Days 8–15, 12 points on Days 16–30, 20 points on Days 31–60, and 30 points after Day 60**. When several schedules are overdue, their deductions combine with diminishing impact (100%, 50%, 25%, then 12.5% for each remaining schedule) and are capped at **30 points total**. The overdue deduction clears as soon as the payer records the payment as sent (`payment_pending`); the receiver must still confirm receipt to complete the settlement.
 
 #### 1. Follow-Through & Staleness Mechanics
 Follow-through measures the proportion of initiated settlements that are confirmed by the receiver. Cancelled requests (`status: "cancelled"`) and rejected requests are excluded from the denominator so users are not penalized for correcting in-flight payment errors:
@@ -236,7 +236,7 @@ Measures the average elapsed time between an expense being added and the debtor 
 $$\text{Initiative Score} = \text{clamp}\left(100 - \frac{\text{Average Initiative Hours}}{336} \times 100,\; 0,\; 100\right)$$
 
 #### 3. Dispute Deductions (`reliabilityIncidents`)
-When a receiver rejects a claimed settlement (`POST /api/settlements/reject`), the incident is recorded in `ActivityLog`. An exponential diminishing-penalty deduction is applied directly against the composite score:
+When a receiver rejects a claimed settlement (`POST /api/settlements/reject`), the authoritative `Settlement` record is preserved with `status: "rejected"` and a rejection reason. The score reads rejected payment records directly, so a best-effort activity-feed write cannot suppress the deduction. An exponential diminishing-penalty deduction is applied directly against the composite score:
 $$\text{Penalty Points} = \text{round}\left(50 \times \left(1 - e^{-0.4 \times R_{\text{weighted}}}\right)\right)$$
 where $R_{\text{weighted}}$ is the recency-weighted count of rejected payment attempts. The deduction caps at 50 points.
 
@@ -247,29 +247,37 @@ where $R_{\text{weighted}}$ is the recency-weighted count of rejected payment at
 - **At Risk (0–39)**: Unresolved debts, high staleness, or receiver-disputed payment attempts.
 - **New (null)**: Insufficient history to calculate a fair score.
 
-### Explanation of the "Confirmed on Time" Metric
-The observation text *“X% of your payments were confirmed on time”* displayed in the UI is calculated in [`backend/src/routes/insights.js`](backend/src/routes/insights.js) as:
-$$\text{onTimePercent} = \text{round}\left(\frac{\text{Confirmed Settlements Count}}{\text{Total Settlements Initiated}} \times 100\right)$$
-- **Denominator**: All settlements initiated by the user (`from: userId`) within the user's shared groups.
-- **Numerator**: The subset of those settlements that have been confirmed by the receiving party (`status === "confirmed"`).
-- **Important Distinction**: This metric represents **peer confirmation** within the Settl application (a peer verifying that they received funds). It is **not** an independently verified bank statement audit of wire transfer execution times.
+### Explanation of the Receiver-Confirmation Metric
+The observation text *“X% of your repayment requests were confirmed by the receiver”* uses the same eligible settlement population as the reliability calculation:
+$$
+\text{confirmationRate} = \text{round}\left(\frac{\text{Receiver-Confirmed Settlements}}{\text{Eligible Settlements Initiated}} \times 100\right)
+$$
+- **Denominator**: Repayment requests initiated by the user (`from: userId`), excluding requests cancelled by the payer and requests rejected by the receiver.
+- **Numerator**: Eligible requests confirmed by the receiver (`status === "confirmed"`).
+- **Important Distinction**: This is **peer confirmation** within Settl. It is not bank verification of transfer execution or proof that a bank statement was audited.
 
 ### Score History & Idempotent Ledger
-- **Model**: `ScoreHistory` records historical score snapshots with `score`, `delta`, `reason`, `eventId`, and `eventType`.
-- **Idempotency**: Fetching `/api/insights/mentor` does **not** insert duplicate records. A new snapshot is written only if the numerical score has changed or if at least 7 days have elapsed since the prior weekly checkpoint.
-- **Score Trend**: The API provides `scoreTrend` containing `delta`, `previousScore`, and `daysAgo`, displayed as a trend badge in the widget.
+- **Model**: `ScoreHistory` records numerical scores, point deltas, human-readable reasons, stable event IDs, event types, and timestamps. Before eligibility, `score_signal` rows record adjustments with `score: null`; they trigger live refreshes but do not enter the numeric ledger.
+- **Event updates**: Expense creation/edits/deletion, upfront-share acknowledgements, repayment requests/confirmations/cancellations/rejections/expiries, group membership changes, and time-based overdue/staleness transitions write score checkpoints.
+- **Idempotency**: Each financial event and each time-based penalty stage has a stable event ID protected by a unique database index. Retries return the existing checkpoint instead of duplicating it. Weekly snapshots are also unique by ISO week.
+- **Score Trend**: The API exposes the latest recorded event delta as `scoreTrend`, with `previousScore` and `daysAgo`, instead of showing a misleading zero after an event checkpoint.
+
+### Trust Score API & Group Visibility
+- `GET /api/insights/trust-score/:userId` returns the canonical score, eligibility state, deductions, bonuses, overdue counts, and scoring factors. Use `?bypassCache=true` to force a fresh calculation.
+- `GET /api/insights/trust-score/group/:groupId` returns all members' score states in one membership-authorized request, including pending adjustments for members still building their history.
+- Access to another member's score requires current shared-group membership. Finn, the group leaderboard, and the individual score API use the same deterministic calculation service.
 
 ### Trust Score Tab Features
 The Trust Score tab in [FinancialMentorWidget.jsx](frontend/src/components/FinancialMentorWidget.jsx) provides:
-1. **Circular Gauge & Status Badge**: Displays prominent $X/100$ score with color-coded band (violet/emerald/amber/rose).
-2. **Trend Pill**: Shows point change since the last valid update (e.g. `+4 pts`).
-3. **Quick Action Prompts**: "Explain Score", "Settle Guide", and "Score Ledger" buttons that populate prompt queries into Finn chat.
-4. **Sub-Tabs**:
-   - **Factors**: Progress bars and weights for the 4 scoring factors.
-   - **Commitments**: Active pending debts with counterparty, group, amount, genuine due dates, and overdue badges.
+1. **Circular Gauge & Status Badge**: Displays the $X/100$ score with a color-coded band (violet/emerald/amber/rose), only after eligibility is reached.
+2. **Building-History State**: Shows remaining activity requirements and any pending deductions or bonuses before a numerical score is unlocked.
+3. **Trend Pill**: Shows point change since the last valid update (e.g. `+4 pts`).
+4. **Quick Action Prompts**: "Explain Score", "Settle Guide", and "Score Ledger" buttons that populate prompt queries into Finn chat.
+5. **Sub-Tabs**:
+   - **Factors**: Progress bars and weights for qualifying scoring dimensions, plus clearly itemized deductions and bonuses.
+   - **Commitments**: Active pending debts with counterparty, group, amount, due dates, and overdue badges.
    - **History**: Audit ledger timeline of recent score events with points gained or lost.
-5. **Next Milestone Checklist**: Practical action item to improve or maintain the score based on real data.
-
+6. **Next Milestone Checklist**: Practical action items to improve or maintain the score based on real data.
 ---
 
 ## Finn AI Financial Mentor
@@ -294,7 +302,7 @@ All 17 tools are defined in [`backend/src/services/mentorTools.js`](backend/src/
 | **Settl Data** | `getExpenseBreakdown` | `months` (optional): 1 to 12, default 3 | Categorical spending breakdown (food, rent, groceries, shopping, etc.) with amounts and percentage shares. |
 | **Settl Data** | `getExpenseDetails` | `months` (optional): 1 to 12, default 3; `limit` (optional): 1 to 50, default 30; `category` (optional): supported expense category | Individual shared expenses with date, description, category, group, full group bill, and the authenticated user’s allocated share. Requires mentoring consent. |
 | **Settl Data** | `getSpendingTrend` | `months` (optional): 1 to 12, default 6 | Monthly spending trends (up to 12 months) showing group share spending, upfront payments, and expense counts. |
-| **Settl Data** | `getTrustScoreDetails` | None | Trust Score (0–100), score band, promptness hours, on-time rate, dispute count, and 4 dimension sub-scores. |
+| **Settl Data** | `getTrustScoreDetails` | None | Trust Score (0–100), score band, promptness hours, on-time rate, dispute deductions, overdue deductions, upfront bonuses, and weighted dimension sub-scores. |
 | **Settl Data** | `getTrustScoreHistory` | None | Historical Trust Score snapshots from `ScoreHistory` (up to 20 entries) with score and timestamp. |
 | **Settl Data** | `getSettlementHistory` | `limit` (optional): 1 to 50, default 10 | Recent settlement history showing group, amount, status, direction (paid/received), counterpart, and date. |
 | **Profile** | `getUserProfile` | None | User financial profile (status, income, savings target, risk comfort, language, active goals); requires consent. |
@@ -416,7 +424,8 @@ Settl/
 │   │   │   ├── knowledgeService.js   # Keyword search and citation formatter for facts
 │   │   │   ├── llmService.js         # Gemini API client with fallback models & retries
 │   │   │   ├── mentorAgent.js        # Finn agent loop, system prompt, tool execution
-│   │   │   └── mentorTools.js        # Registry of 16 deterministic Finn tools
+│   │   │   ├── mentorTools.js        # Registry of 16 deterministic Finn tools
+│   │   │   └── trustScoreService.js  # Shared Trust Score calculation for APIs, leaderboard, and Finn
 │   │   ├── utils/
 │   │   │   ├── debtSimplify.js       # Greedy debt simplification algorithm
 │   │   │   ├── email.js              # Nodemailer email verification dispatch
@@ -603,7 +612,7 @@ All application endpoints are mounted under `/api` and require authenticated HTT
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/settlements/simplify/:id` | Protected | Compute net balances and simplified debt transactions for a group. |
 | `POST` | `/api/settlements/settle` | Protected | Payer records a payment as pending; an optional `Idempotency-Key` makes retries safe. May include an optional `upiReference` (6–64 characters). The receiver must independently verify receipt and confirm before debt clears. An accepted schedule can be linked by `scheduleId`. |
-| `POST` | `/api/settlements/schedule` | Protected | Payer proposes an amount and optional calendar date within the next three calendar months; if omitted, Settl applies a 15-day deadline in the payer's timezone. Both parties receive reminders the day before and on the due date. Accepted repayments still unpaid after the due date trigger an overdue alert and a temporary 10-point Trust Score deduction (maximum 30). An optional `Idempotency-Key` makes retries safe; reusing a key with changed details returns `409`. The proposal does not change balances. |
+| `POST` | `/api/settlements/schedule` | Protected | Payer proposes an amount and optional calendar date within the next three calendar months; if omitted, Settl applies a 15-day deadline in the payer's timezone. Both parties receive reminders the day before and on the due date. Accepted repayments still unpaid after the due date trigger an overdue alert and a tiered Trust Score deduction (Day 1: 1 point; Days 2–3: 2; Days 4–7: 3; Days 8–15: 7; Days 16–30: 12; Days 31–60: 20; after Day 60: 30; combined maximum 30). The deduction clears when the payer records payment as sent. An optional `Idempotency-Key` makes retries safe; reusing a key with changed details returns `409`. The proposal does not change balances. |
 | `GET` | `/api/settlements/schedules/:groupId` | Protected | Retrieve active payment schedules for the current user, including due tomorrow, due today, and overdue states. |
 | `POST` | `/api/settlements/schedule/:scheduleId/respond` | Protected | Recipient accepts or rejects a proposed repayment date. |
 | `POST` | `/api/settlements/schedule/:scheduleId/cancel` | Protected | Either participant cancels a proposed or accepted schedule. |
@@ -622,12 +631,13 @@ All application endpoints are mounted under `/api` and require authenticated HTT
 | `PATCH` | `/api/notifications/read-all` | Protected | Mark all of the current user's notifications as read. |
 | `DELETE` | `/api/notifications` | Protected | Clear the current user's notifications without removing reminder deduplication records. |
 
-> Accepted payment schedules create persistent reminders for both participants one day before the due date and again on the due date. The backend worker scans at startup and every 15 minutes; reminders remain available if a participant is offline. Notifications are private to each participant and do not change balances or Trust Score. No email or browser push notifications are sent.
+> Accepted payment schedules create persistent reminders for both participants one day before the due date and again on the due date. The backend worker scans at startup and every 15 minutes; reminders remain available if a participant is offline. The same worker records idempotent Trust Score checkpoints as accepted schedules become overdue and as unconfirmed repayment requests age past their neutral period. Reminder notifications themselves do not change balances. No email or browser push notifications are sent.
 
 ### Insights & Trust Score (`/api/insights`)
 | Method | Endpoint | Access | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/insights/trust-score/:userId` | Protected | Compute authoritative Trust Score (0–100) for a group member. |
+| `GET` | `/api/insights/trust-score/:userId` | Protected | Compute authoritative Trust Score (0–100) for a group member, including status, factor breakdown, active deductions, and bonuses. |
+| `GET` | `/api/insights/trust-score/group/:groupId` | Protected | Fetch all current group members’ Trust Score states in one request; requires current group membership and includes pending adjustments for ineligible members. |
 | `GET` | `/api/insights/mentor` | Protected | Full mentor report: score, trend, factor breakdown, pending commitments, history. |
 | `GET` | `/api/insights/tips` | Protected | AI-generated financial tips based on group spending patterns. |
 
@@ -685,7 +695,7 @@ User ────< Group (members.user)
 4. **`Settlement`**: Peer transaction between `from` and `to` members. `status` lifecycle transitions through `pending`, `confirmed`, `cancelled`, `expired`, and `rejected`. Stores `dueDate`, `rejectionReason`, an optional payer-provided `upiReference` (not independently verified), and `sourceExpenseIds` snapshotting the group's expense ledger when the payment was validated.
 5. **`SettlementSchedule`**: Separate future-repayment agreement with payer, receiver, amount, date-only due date, response state, optional linked payment, and `sourceExpenseIds` snapshotting the group's expense ledger when the agreement was created. Only payment confirmation completes a schedule; a proposal or acceptance never changes group balances. Accepted schedules expose due tomorrow, due today, and overdue states.
 6. **`ActivityLog`**: Immutable audit record tracking expense, settlement, and schedule lifecycle events (`schedule_proposed`, `schedule_accepted`, `schedule_rejected`, `schedule_cancelled`, `schedule_completed`) with metadata.
-7. **`ScoreHistory`**: Historical ledger of Trust Scores containing `score`, `delta`, `reason`, `eventId`, and `eventType` (`initial_baseline`, `score_adjustment`, `weekly_snapshot`).
+7. **`ScoreHistory`**: Historical ledger of Trust Score adjustments containing `score`, `delta`, `reason`, `eventId`, and `eventType` (`initial_baseline`, `score_adjustment`, `score_signal`, `weekly_snapshot`). A `score_signal` stores an idempotent pre-eligibility adjustment with `score: null` and is excluded from numeric history and trends.
 8. **`UserFinancialProfile`**: Consent-gated profile storing `status`, `monthlyIncome`, `monthlySavingsTarget`, `goals` (`name`, `targetAmount`, `deadline`, `savedSoFar`), `riskComfort`, and `consentToUseForMentor`.
 9. **`MentorConversation`**: Multiple named, archivable Finn sessions per user. Each session stores its own message history, activity timestamps, and independent in-flight request lease.
 10. **`Message`**: Real-time group chat message with `group`, `sender`, and `content`.
@@ -823,7 +833,7 @@ For deployments on Vercel or similar platforms, [`frontend/vercel.json`](fronten
 | :--- | :--- | :--- |
 | **Greedy Debt Simplification** | **Implemented** | Paise precision, bipartite matching, direction enforcement. |
 | **UPI Deep Linking & Dynamic QR** | **Implemented** | `upi://pay` deep links and desktop SVG QR codes. |
-| **Authoritative Trust Score (0–100)** | **Implemented** | 4-dimension scoring, staleness decay, dispute penalties, score ledger. |
+| **Authoritative Trust Score (0–100)** | **Implemented** | Three weighted scoring dimensions, time-based repayment and dispute deductions, acknowledgement bonus, idempotent event ledger, and live group visibility. |
 | **Finn AI Financial Mentor** | **Implemented** | 16 tools, Gemini loop, keyword knowledge grounding, consent gating. |
 | **Trust Score Interactive UI** | **Implemented** | Score gauge, trend pill, quick actions, factors, commitments, ledger. |
 | **Redis-Backed Rate Limiting** | **Implemented** | Shared counters for auth, verification, Trust Score, financial tips, and Finn chat; configure `REDIS_URL` in production to enable it. |

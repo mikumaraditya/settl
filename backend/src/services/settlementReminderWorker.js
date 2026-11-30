@@ -1,6 +1,7 @@
 import Notification from "../models/Notification.js";
+import Settlement from "../models/Settlement.js";
 import SettlementSchedule from "../models/SettlementSchedule.js";
-import { clearInsightCaches } from "../routes/insights.js";
+import { recordTrustScoreSnapshot } from "../routes/insights.js";
 import { getIO } from "../socket.js";
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000;
@@ -31,6 +32,44 @@ const getDateInTimeZone = (timeZone, now) => {
 const formatAmount = (amount) =>
   Number(amount).toLocaleString("en-IN", { maximumFractionDigits: 2 });
 
+/**
+ * Pending repayments gradually lose repayment-reliability credit after the
+ * 3-day neutral window. Record one idempotent checkpoint per aging day so the
+ * ledger reflects time-based changes even when nobody opens Finn's report.
+ */
+export async function processPendingSettlementTrustScoreStages({ now = new Date() } = {}) {
+  const latestDateToScan = new Date(now.getTime() - 3 * 86400000);
+  const settlements = await Settlement.find({
+    status: { $in: ["pending", "expired"] },
+    createdAt: { $lte: latestDateToScan },
+  })
+    // Always process the oldest unresolved repayments first. A newest-first
+    // capped scan could repeatedly select the same 1,000 recent rows and starve
+    // older overdue requests from receiving their required ledger checkpoints.
+    .sort({ createdAt: 1, _id: 1 })
+    .select("_id from createdAt")
+    .limit(1000)
+    .lean();
+
+  let checkpointCount = 0;
+  for (const settlement of settlements) {
+    const ageDays = Math.max(0, (now.getTime() - new Date(settlement.createdAt).getTime()) / 86400000);
+    if (ageDays < 3 || !settlement.from) continue;
+    const completedAgeDay = Math.floor(ageDays);
+    const stage = completedAgeDay >= 15 ? "day-15-plus" : `day-${completedAgeDay}`;
+    const entry = await recordTrustScoreSnapshot(settlement.from, {
+      eventId: `settlement_staleness:${settlement._id}:${stage}`,
+      reason: `Your repayment request has remained unconfirmed for ${Math.floor(ageDays)} days`,
+      createdAt: now,
+    }).catch((scoreError) => {
+      console.warn("Pending-settlement Trust Score checkpoint failed:", scoreError.message);
+      return null;
+    });
+    if (entry) checkpointCount += 1;
+  }
+  return checkpointCount;
+}
+
 const emitCreated = (userId, notification) => {
   try {
     getIO().to(`user:${userId}`).emit("notification_created", {
@@ -53,6 +92,12 @@ const emitCreated = (userId, notification) => {
 };
 
 export async function processSettlementScheduleReminders({ now = new Date() } = {}) {
+  try {
+    await processPendingSettlementTrustScoreStages({ now });
+  } catch (scoreError) {
+    console.warn("Pending-settlement Trust Score scan failed:", scoreError.message);
+  }
+
   const schedules = await SettlementSchedule.find({
     status: "accepted",
     active: true,
@@ -71,6 +116,33 @@ export async function processSettlementScheduleReminders({ now = new Date() } = 
     const overdueDays = dueDateOnly < today
       ? Math.floor((Date.parse(today + "T00:00:00.000Z") - Date.parse(dueDateOnly + "T00:00:00.000Z")) / 86400000)
       : 0;
+
+    // Trust Score penalties are time-based, so checkpoint each penalty tier even
+    // when no reminder is due yet. Stable per-tier keys keep the 15-minute scan
+    // idempotent while recording each meaningful increase in lateness.
+    if (overdueDays > 0 && schedule.from?._id) {
+      const penaltyStage = overdueDays === 1
+        ? "grace-day-1"
+        : overdueDays <= 3
+          ? "grace-day-2-3"
+          : overdueDays <= 7
+            ? "overdue-day-4-7"
+            : overdueDays <= 15
+              ? "overdue-day-8-15"
+              : overdueDays <= 30
+                ? "overdue-day-16-30"
+                : overdueDays <= 60
+                  ? "overdue-day-31-60"
+                  : "overdue-day-61-plus";
+      await recordTrustScoreSnapshot(schedule.from._id, {
+        eventId: `schedule_overdue:${schedule._id}:${penaltyStage}`,
+        reason: `Your agreed repayment is ${overdueDays} day${overdueDays === 1 ? "" : "s"} overdue`,
+        createdAt: now,
+      }).catch((scoreError) => {
+        console.warn("Overdue Trust Score checkpoint failed:", scoreError.message);
+      });
+    }
+
     const reminderStage = overdueDays >= 4
       ? "overdue"
       : dueDateOnly === today
@@ -153,9 +225,6 @@ export async function processSettlementScheduleReminders({ now = new Date() } = 
           if (created) {
             emitCreated(participant.userId, created);
             createdCount += 1;
-            if (reminderStage === "overdue") {
-              clearInsightCaches([schedule.from._id.toString()]);
-            }
           }
         }
       } catch (error) {

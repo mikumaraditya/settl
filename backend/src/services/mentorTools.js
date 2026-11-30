@@ -1,15 +1,13 @@
-import mongoose from "mongoose";
 import User from "../models/User.js";
 import Group from "../models/Group.js";
 import Expense from "../models/Expense.js";
 import Settlement from "../models/Settlement.js";
-import ActivityLog from "../models/ActivityLog.js";
 import ScoreHistory from "../models/ScoreHistory.js";
 import UserFinancialProfile from "../models/UserFinancialProfile.js";
 import { sanitizePromptText } from "../utils/sanitizeInput.js";
-import { computeMentorReport } from "../utils/financialMentor.js";
 import simplifyDebts, { computeBalances } from "../utils/debtSimplify.js";
 import { buildGroupBalanceEvidence } from "../utils/financialReconciliation.js";
+import { getTrustScoreForUser } from "./trustScoreService.js";
 
 const round = (val) => Math.round(Number(val || 0) * 100) / 100;
 const escapeRegex = (value) => value.split("").map((char) => {
@@ -590,70 +588,31 @@ export const MENTOR_TOOLS_REGISTRY = [
       properties: {},
     },
     handler: async (userId) => {
-      const groups = await Group.find({ "members.user": userId }).select("name").lean();
-      const groupIds = groups.map((g) => g._id);
-
-      if (groupIds.length === 0) {
-        return {
-          status: "not_enough_data",
-          score: null,
-          scoreBand: "New",
-          message: "No group activity available yet.",
-        };
-      }
-
-      const [expenses, settlements, rejections] = await Promise.all([
-        Expense.find({
-          group: { $in: groupIds },
-          $or: [{ "splits.user": userId }, { paidBy: userId }],
-        }).lean(),
-        Settlement.find({ group: { $in: groupIds }, from: userId }).lean(),
-        ActivityLog.find({
-          type: "settlement_rejected",
-          "meta.fromId": { $in: [String(userId), new mongoose.Types.ObjectId(userId)] },
-          group: { $in: groupIds },
-        }).lean(),
-      ]);
-
-      const personalExpenses = expenses
-        .map((exp) => {
-          const share = exp.splits?.find((s) => s.user?.toString() === userId.toString());
-          return {
-            ...exp,
-            personalShare: Number(share?.amount || 0),
-            isPaidByUser: exp.paidBy?.toString() === userId.toString(),
-          };
-        })
-        .filter((e) => e.personalShare > 0 || e.isPaidByUser);
-
-      const activeMonths = new Set(personalExpenses.map((e) => e.createdAt.toISOString().slice(0, 7)));
-
-      if (personalExpenses.length < 3 || activeMonths.size < 2) {
-        return {
-          status: "new",
-          score: null,
-          scoreBand: "New",
-          explanation: "Building your Trust Score requires at least 3 shared expenses across 2 different months.",
-          activityCount: {
-            expenses: personalExpenses.length,
-            months: activeMonths.size,
-            settlements: settlements.length,
-          },
-        };
-      }
-
-      const report = computeMentorReport(settlements, personalExpenses, rejections);
+      const report = await getTrustScoreForUser(userId);
+      const activity = report.activity || {
+        expenses: 0,
+        activeMonths: 0,
+        settlements: 0,
+        groups: 0,
+      };
 
       return {
-        status: "ready",
-        score: report.score,
-        scoreBand: report.scoreBand,
-        scoreBandSummary: report.scoreBandSummary,
-        signals: report.signals,
-        signalBreakdown: report.signalBreakdown,
-        primaryFocus: report.primaryFocus,
-        totalSettlements: settlements.length,
-        disputedSettlements: rejections.length,
+        ...report,
+        ...(report.status === "not_enough_data"
+          ? { message: "No group activity available yet." }
+          : {}),
+        ...(report.status === "new"
+          ? {
+              explanation: "Building your Trust Score requires at least 3 shared expenses across 2 different months.",
+              activityCount: {
+                expenses: activity.expenses,
+                months: activity.activeMonths,
+                settlements: activity.settlements,
+              },
+            }
+          : {}),
+        totalSettlements: activity.settlements,
+        disputedSettlements: report.signals?.rejectionsCount || 0,
       };
     },
   },
@@ -665,7 +624,7 @@ export const MENTOR_TOOLS_REGISTRY = [
       properties: {},
     },
     handler: async (userId) => {
-      const history = await ScoreHistory.find({ user: userId })
+      const history = await ScoreHistory.find({ user: userId, eventType: { $ne: "score_signal" } })
         .sort({ createdAt: -1 })
         .limit(20)
         .lean();
