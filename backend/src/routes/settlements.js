@@ -108,7 +108,7 @@ const addMonthsToDateOnly = (dateOnly, months) => {
   target.setUTCDate(Math.min(day, lastDay));
   return target.toISOString().slice(0, 10);
 };
-import { clearInsightCaches, recordTrustScoreSnapshot, recordTrustScoreSnapshots } from './insights.js';
+import { clearInsightCaches, recordTrustScoreSnapshot } from './insights.js';
 
 const router = express.Router();
 
