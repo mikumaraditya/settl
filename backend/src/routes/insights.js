@@ -159,18 +159,23 @@ export async function getTrustScoreForUser(userId) {
     Settlement.find({ group: { $in: groupIds }, from: userId })
       .select("status amount group createdAt updatedAt")
       .lean(),
-    ActivityLog.find({
-      type: "settlement_rejected",
-      "meta.fromId": { $in: [String(userId), new mongoose.Types.ObjectId(userId)] },
+    // The rejected settlement itself is authoritative; score penalties must
+    // not depend on the best-effort activity-feed write succeeding.
+    Settlement.find({
       group: { $in: groupIds },
+      from: userId,
+      status: "rejected",
     })
-      .select("createdAt")
+      .select("createdAt updatedAt")
       .lean(),
     SettlementSchedule.find({ group: { $in: groupIds }, from: userId, status: "accepted", active: true })
       .select("dueDate timeZone")
       .lean(),
   ]);
   const overdueSchedules = getOverdueRepaymentSchedules(acceptedSchedules);
+  const rejectionEvents = rejections.map((rejection) => ({
+    createdAt: rejection.updatedAt || rejection.createdAt,
+  }));
 
   const groupNames = new Map(groups.map((group) => [group._id.toString(), group.name]));
   const personalExpenses = expenses
@@ -197,7 +202,7 @@ export async function getTrustScoreForUser(userId) {
     };
   }
 
-  const report = computeMentorReport(settlements, personalExpenses, rejections, overdueSchedules);
+  const report = computeMentorReport(settlements, personalExpenses, rejectionEvents, overdueSchedules);
   return {
     status: "ready",
     score: report.score,
@@ -385,8 +390,10 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
       Settlement.find({ group: { $in: groupIds }, from: req.user.id })
         .select("status amount group createdAt updatedAt")
         .lean(),
-      ActivityLog.find({ type: 'settlement_rejected', 'meta.fromId': { $in: [String(req.user.id), new mongoose.Types.ObjectId(req.user.id)] }, group: { $in: groupIds } })
-        .select("createdAt")
+      // Read receiver rejections from the payment record, not from a
+      // best-effort ActivityLog entry, so score deductions cannot be skipped.
+      Settlement.find({ group: { $in: groupIds }, from: req.user.id, status: "rejected" })
+        .select("createdAt updatedAt")
         .lean(),
       Settlement.find({
         group: { $in: groupIds },
@@ -409,6 +416,9 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
         .lean(),
     ]);
     const overdueSchedules = getOverdueRepaymentSchedules(acceptedSchedulesRaw);
+    const rejectionEvents = rejections.map((rejection) => ({
+      createdAt: rejection.updatedAt || rejection.createdAt,
+    }));
 
     const groupNames = new Map(groups.map((group) => [group._id.toString(), group.name]));
 
@@ -492,7 +502,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
     }
 
     // Call computeMentorReport utility
-    const report = computeMentorReport(settlements, personalExpenses, rejections, overdueSchedules);
+    const report = computeMentorReport(settlements, personalExpenses, rejectionEvents, overdueSchedules);
 
     const totalPersonalShare = personalExpenses.reduce((sum, e) => sum + e.personalShare, 0);
     const totalFrontedAmount = personalExpenses.filter(e => e.isPaidByUser).reduce((sum, e) => sum + e.amount, 0);
