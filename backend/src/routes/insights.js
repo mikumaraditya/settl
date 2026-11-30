@@ -16,6 +16,7 @@ import UserFinancialProfile from "../models/UserFinancialProfile.js";
 import mongoose from "mongoose";
 import rateLimit from "express-rate-limit";
 import { createRateLimitStore } from "../config/rateLimitStore.js";
+import { getIO } from "../socket.js";
 
 const router = express.Router();
 
@@ -267,6 +268,14 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
       createdAt,
     });
     clearInsightCaches([userKey]);
+    try {
+      const groups = await Group.find({ "members.user": userKey }).select("_id").lean();
+      for (const group of groups) {
+        getIO()?.to(group._id.toString()).emit("trust_score_updated", { userId: userKey });
+      }
+    } catch (emitError) {
+      console.warn("Trust Score update broadcast failed:", emitError.message);
+    }
     return entry;
   } catch (error) {
     // A duplicate means another request/worker already recorded this event.
