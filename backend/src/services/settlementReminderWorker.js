@@ -80,7 +80,6 @@ export async function processSettlementScheduleReminders({ now = new Date() } = 
           : null;
 
     // First overdue reminder on Day 4, then weekly on Days 11, 18, 25...
-    // First overdue reminder on Day 4, then weekly on Days 11, 18, 25...
     // Use a stable first-reminder key so the worker can catch up if it missed Day 4.
     const overdueReminderKey = overdueDays >= 4 && overdueDays < 11
       ? "day4"
