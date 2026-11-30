@@ -1,6 +1,6 @@
 import Notification from "../models/Notification.js";
 import SettlementSchedule from "../models/SettlementSchedule.js";
-import { clearInsightCaches } from "../routes/insights.js";
+import { clearInsightCaches, recordTrustScoreSnapshot } from "../routes/insights.js";
 import { getIO } from "../socket.js";
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000;
@@ -71,6 +71,34 @@ export async function processSettlementScheduleReminders({ now = new Date() } = 
     const overdueDays = dueDateOnly < today
       ? Math.floor((Date.parse(today + "T00:00:00.000Z") - Date.parse(dueDateOnly + "T00:00:00.000Z")) / 86400000)
       : 0;
+
+    // Trust Score penalties are time-based, so checkpoint each penalty tier even
+    // when no reminder is due yet. Stable per-tier keys keep the 15-minute scan
+    // idempotent while recording each meaningful increase in lateness.
+    if (overdueDays > 0 && schedule.from?._id) {
+      const penaltyStage = overdueDays === 1
+        ? "grace-day-1"
+        : overdueDays <= 3
+          ? "grace-day-2-3"
+          : overdueDays <= 7
+            ? "overdue-day-4-7"
+            : overdueDays <= 15
+              ? "overdue-day-8-15"
+              : overdueDays <= 30
+                ? "overdue-day-16-30"
+                : overdueDays <= 60
+                  ? "overdue-day-31-60"
+                  : "overdue-day-61-plus";
+      clearInsightCaches([schedule.from._id.toString()]);
+      await recordTrustScoreSnapshot(schedule.from._id, {
+        eventId: `schedule_overdue:${schedule._id}:${penaltyStage}`,
+        reason: `Your agreed repayment is ${overdueDays} day${overdueDays === 1 ? "" : "s"} overdue`,
+        createdAt: now,
+      }).catch((scoreError) => {
+        console.warn("Overdue Trust Score checkpoint failed:", scoreError.message);
+      });
+    }
+
     const reminderStage = overdueDays >= 4
       ? "overdue"
       : dueDateOnly === today
