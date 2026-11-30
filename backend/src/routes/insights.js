@@ -118,9 +118,15 @@ export const getMentorCopy = async (score, scoreBand, signalBreakdown, observati
 async function broadcastTrustScoreUpdated(userKey) {
   clearInsightCaches([userKey]);
   try {
+    const io = getIO();
+    const payload = { userId: userKey };
+    // Always notify the member's private room. This also reaches someone who
+    // just left their final group and therefore has no group room to receive a
+    // score-availability change.
+    io?.to(`user:${userKey}`)?.emit("trust_score_updated", payload);
     const groups = await Group.find({ "members.user": userKey }).select("_id").lean();
     for (const group of groups) {
-      getIO()?.to(group._id.toString()).emit("trust_score_updated", { userId: userKey });
+      io?.to(group._id.toString())?.emit("trust_score_updated", payload);
     }
   } catch (emitError) {
     console.warn("Trust Score update broadcast failed:", emitError.message);
@@ -152,14 +158,19 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
 
   const snapshot = await getTrustScoreForUser(userKey);
   if (snapshot.status !== "ready" || !Number.isFinite(snapshot.score)) {
-    if (snapshot.status !== "new") return null;
+    // A member can lose score eligibility when leaving their last group. Store
+    // that transition as a non-numeric signal so clients discard stale scores.
+    if (!["new", "not_enough_data"].includes(snapshot.status)) return null;
 
     const existingSignal = await ScoreHistory.findOne({
       user: userKey,
       eventType: "score_signal",
       eventId: stableEventId,
     }).lean();
-    if (existingSignal) return existingSignal;
+    if (existingSignal) {
+      await broadcastTrustScoreUpdated(userKey);
+      return existingSignal;
+    }
 
     try {
       const signalEntry = await ScoreHistory.create({
@@ -168,7 +179,9 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
         delta: 0,
         reason: [
           typeof reason === "string" ? reason.trim() : "",
-          "Adjustment tracked while building enough history for a numerical Trust Score",
+          snapshot.status === "not_enough_data"
+            ? "Trust Score is unavailable because you are no longer a member of any group"
+            : "Adjustment tracked while building enough history for a numerical Trust Score",
         ].filter(Boolean).join(" — "),
         eventType: "score_signal",
         eventId: stableEventId,
@@ -179,11 +192,13 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
       return signalEntry;
     } catch (error) {
       if (error?.code === 11000) {
-        return ScoreHistory.findOne({
+        const existingEntry = await ScoreHistory.findOne({
           user: userKey,
           eventType: "score_signal",
           eventId: stableEventId,
         }).lean();
+        await broadcastTrustScoreUpdated(userKey);
+        return existingEntry;
       }
       throw error;
     }
@@ -220,11 +235,13 @@ export async function recordTrustScoreSnapshot(userId, { eventId, reason, create
   } catch (error) {
     // A duplicate means another request/worker already recorded this event.
     if (error?.code === 11000) {
-      return ScoreHistory.findOne({
+      const existingEntry = await ScoreHistory.findOne({
         user: userKey,
         eventType: "score_adjustment",
         eventId: stableEventId,
       }).lean();
+      await broadcastTrustScoreUpdated(userKey);
+      return existingEntry;
     }
     throw error;
   }
