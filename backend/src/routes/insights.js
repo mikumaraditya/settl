@@ -393,7 +393,7 @@ router.get("/mentor", protect, requireVerified, mentorRateLimiter, async (req, r
         .sort({ createdAt: -1 })
         .limit(10)
         .lean(),
-      ScoreHistory.find({ user: req.user.id })
+      ScoreHistory.find({ user: req.user.id, eventType: { $ne: "score_signal" } })
         .sort({ createdAt: -1 })
         .limit(10)
         .lean(),
