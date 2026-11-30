@@ -391,6 +391,13 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
       console.warn("Expense notification could not be delivered:", socketError);
     }
 
+    // The expense is committed; release the group mutation lease before
+    // running score queries for every participant so leaderboard bookkeeping
+    // cannot block the next financial write.
+    await releaseGroupMutation(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
+    reservedMutationToken = null;
+
     try {
       const affectedUsers = [paidBy, ...finalSplits.map(split => split.user)];
       clearInsightCaches(affectedUsers);
@@ -402,10 +409,6 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
     } catch (cacheError) {
       console.warn("Expense Trust Score update could not be completed:", cacheError);
     }
-
-    await releaseGroupMutation(reservedGroupId, reservedMutationToken);
-    reservedGroupId = null;
-    reservedMutationToken = null;
     return res.status(201).json(responseExpense);
   } catch (error) {
     console.error("Error creating expense:", error);
@@ -710,6 +713,12 @@ router.put("/:id", async (req, res) => {
       console.warn("Expense update notification could not be delivered:", socketError);
     }
 
+    // Release the financial mutation lease before recomputing scores for all
+    // old and new participants; score bookkeeping must not serialize group writes.
+    await releaseGroupMutation(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
+    reservedMutationToken = null;
+
     try {
       const affectedUsers = [
         updatedExpense.paidBy?._id || updatedExpense.paidBy,
@@ -725,10 +734,6 @@ router.put("/:id", async (req, res) => {
     } catch (cacheError) {
       console.warn("Expense update Trust Score update could not be completed:", cacheError);
     }
-
-    await releaseGroupMutation(reservedGroupId, reservedMutationToken);
-    reservedGroupId = null;
-    reservedMutationToken = null;
     return res.json(updatedExpense);
   } catch (error) {
     console.error("Error updating expense:", error);
@@ -834,6 +839,12 @@ router.delete("/:id", async (req, res) => {
       console.warn("Expense deletion notification could not be delivered:", socketError);
     }
 
+    // The deletion is committed; release the group mutation lease before
+    // score recomputation so other financial writes are not held by bookkeeping.
+    await releaseGroupMutation(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
+    reservedMutationToken = null;
+
     try {
       const affectedUsers = [deletedExpense.paidBy, ...deletedExpense.splits.map(split => split.user)];
       clearInsightCaches(affectedUsers);
@@ -845,10 +856,6 @@ router.delete("/:id", async (req, res) => {
     } catch (cacheError) {
       console.warn("Expense deletion Trust Score update could not be completed:", cacheError);
     }
-
-    await releaseGroupMutation(reservedGroupId, reservedMutationToken);
-    reservedGroupId = null;
-    reservedMutationToken = null;
     return res.json({ message: "Expense deleted", expenseId: deletedExpense._id });
   } catch (error) {
     console.error("Error deleting expense:", error);
