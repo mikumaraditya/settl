@@ -565,7 +565,11 @@ router.post("/settle", protect, async (req, res) => {
       meta: { amount, toName: populated.to?.name, toId: toUserId },
     }).catch(error => console.error("Could not record settlement-requested activity:", error));
 
-    res.status(201).json(populated);
+    // Release the financial write lease before recording the separate score
+    // checkpoint. The HTTP response must never expose a successful payment
+    // while its group remains locked by post-write Trust Score bookkeeping.
+    await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
 
     // Bust the payer's cached trust score — a new pending settlement
     // changes their repayment-reliability picture immediately.
@@ -574,8 +578,7 @@ router.post("/settle", protect, async (req, res) => {
       eventId: `settlement_requested:${settlement._id}`,
       reason: "You initiated a repayment and are waiting for the receiver to confirm it",
     }).catch((scoreError) => console.warn("Settlement-request Trust Score update failed:", scoreError));
-    await releaseGroupWrite(reservedGroupId, reservedMutationToken);
-    reservedGroupId = null;
+    res.status(201).json(populated);
   } catch (error) {
     console.error("Error creating settlement request:", error);
     if (error?.code === 11000) {
