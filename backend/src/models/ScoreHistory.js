@@ -17,6 +17,12 @@ scoreHistorySchema.index(
   { user: 1, eventId: 1 },
   { unique: true, partialFilterExpression: { eventType: "weekly_snapshot", eventId: { $type: "string" } } },
 );
+// Every event-driven score adjustment has a stable event identity. This prevents
+// duplicate ledger entries when API retries or concurrent workers process an event.
+scoreHistorySchema.index(
+  { user: 1, eventType: 1, eventId: 1 },
+  { unique: true, partialFilterExpression: { eventId: { $type: "string" } } },
+);
 
 const ScoreHistory = mongoose.model("ScoreHistory", scoreHistorySchema);
 
