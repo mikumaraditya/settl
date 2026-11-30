@@ -382,35 +382,32 @@ export default function GroupDetail() {
   const [settlementLoadError, setSettlementLoadError] = useState('')
   const [memberScores, setMemberScores]             = useState({})
 
-  // Fetch the latest score for every visible member. Do not skip already-loaded
-  // members: their score can change after any financial event or overdue stage.
+  // Fetch the whole leaderboard in one request so larger groups do not
+  // exhaust the per-user Trust Score rate limit with one request per member.
   const fetchMemberScores = useCallback(async (members = group?.members) => {
     const memberIds = [...new Set((members || [])
       .map((member) => member.user?._id)
       .filter(Boolean)
       .map(String))];
-    if (memberIds.length === 0) return;
+    if (memberIds.length === 0) {
+      setMemberScores({});
+      return;
+    }
 
-    const results = await Promise.all(memberIds.map(async (id) => {
-      try {
-        const { data } = await axios.get(`/insights/trust-score/${id}?bypassCache=true`);
-        return { id, data };
-      } catch {
-        return null;
-      }
-    }));
-
-    setMemberScores((previous) => {
-      const next = {};
-      memberIds.forEach((id) => {
-        next[id] = previous[id];
+    try {
+      const { data } = await axios.get(`/insights/trust-score/group/${id}?bypassCache=true`);
+      const returnedScores = data?.scores || {};
+      setMemberScores((previous) => {
+        const next = {};
+        memberIds.forEach((memberId) => {
+          next[memberId] = returnedScores[memberId] || previous[memberId];
+        });
+        return next;
       });
-      results.filter(Boolean).forEach(({ id, data }) => {
-        next[id] = data;
-      });
-      return next;
-    });
-  }, [group?.members]);
+    } catch {
+      // Preserve the last known leaderboard if a refresh fails transiently.
+    }
+  }, [group?.members, id]);
 
   const memberScoreRefreshRef = useRef(fetchMemberScores);
 
