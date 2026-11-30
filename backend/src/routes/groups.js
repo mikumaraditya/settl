@@ -12,7 +12,7 @@ import Message from '../models/Message.js';
 import SettlementSchedule from '../models/SettlementSchedule.js';
 import protect from '../middleware/auth.js';
 import requireVerified from '../middleware/requireVerified.js';
-import { clearInsightCaches } from './insights.js';
+import { clearInsightCaches, recordTrustScoreSnapshot, recordTrustScoreSnapshots } from './insights.js';
 import simplifyDebts from '../utils/debtSimplify.js';
 
 const router = express.Router();
@@ -345,6 +345,10 @@ router.post("/:id/members", async (req, res) => {
     }
 
     clearInsightCaches([userToAdd._id]);
+    await recordTrustScoreSnapshot(userToAdd._id, {
+      eventId: `member_added:${group._id}:${userToAdd._id}`,
+      reason: `You joined the group "${group.name}"`,
+    }).catch((scoreError) => console.warn("New-member Trust Score update failed:", scoreError));
 
     ActivityLog.create({
       group: group._id,
@@ -523,6 +527,10 @@ router.delete("/:id/members/:userId", async (req, res) => {
     }
 
     clearInsightCaches([targetId]);
+    await recordTrustScoreSnapshot(targetId, {
+      eventId: `member_removed:${group._id}:${targetId}:${updated.updatedAt?.getTime?.() || Date.now()}`,
+      reason: `You left the group "${group.name}"`,
+    }).catch((scoreError) => console.warn("Membership-change Trust Score update failed:", scoreError));
 
     if (isSelf) {
       ActivityLog.create({
@@ -787,7 +795,13 @@ router.delete("/:id", async (req, res) => {
 
     deletionMutationId = null;
     lockedGroupId = null;
-    clearInsightCaches(lock.members.map((member) => member.user));
+    const affectedUsers = lock.members.map((member) => member.user);
+    clearInsightCaches(affectedUsers);
+    await recordTrustScoreSnapshots(
+      affectedUsers,
+      `group_deleted:${lock._id}`,
+      `The group "${lock.name}" was deleted`
+    ).catch((scoreError) => console.warn("Group-deletion Trust Score update failed:", scoreError));
     return res.json({ message: "Group deleted" });
   } catch (error) {
     console.error("Error deleting group:", error);
