@@ -76,25 +76,6 @@ export default function FinancialMentorWidget() {
     }
   };
 
-  const handleQuickAction = (actionType) => {
-    if (actionType === 'explain') {
-      setActiveTab('chat');
-      setTimeout(() => {
-        chatRef.current?.sendMessage(
-          `Can you explain my current Trust Score of ${mentor?.score ?? 'N/A'}/100 in the '${mentor?.scoreBand || 'New'}' category and what factors contributed to it?`
-        );
-      }, 100);
-    } else if (actionType === 'settle') {
-      setActiveTab('chat');
-      setTimeout(() => {
-        chatRef.current?.sendMessage(
-          `Help me plan my settlements: what are my pending or overdue commitments, and how should I prioritize clearing them?`
-        );
-      }, 100);
-    } else if (actionType === 'history') {
-      setActiveHistoryTab('history');
-    }
-  };
 
   // Check window size for mobile sheet vs tablet vs desktop panel
   useEffect(() => {
@@ -529,98 +510,81 @@ export default function FinancialMentorWidget() {
               ) : (
                 /* Eligible Score View */
                 <div className="flex flex-col gap-4">
-                  {/* Primary Score Banner */}
+                  {/* Primary Score Overview */}
                   {(() => {
                     const style = getScoreBandStyle(mentor?.scoreBand);
+                    const scoreValue = Math.max(0, Math.min(100, Number(mentor?.score) || 0));
                     return (
-                      <div className="bg-white dark:bg-[#131c31] border border-slate-200 dark:border-white/10 rounded-2xl p-4 sm:p-5 shadow-xs relative overflow-hidden">
-                        <div className="flex items-center justify-between gap-4">
-                          <div className="flex items-center gap-3.5">
-                            {/* Score Gauge Circle */}
-                            <div className="relative flex-shrink-0 flex flex-col items-center justify-center w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-500/10 via-violet-500/10 to-indigo-500/5 border border-indigo-500/25 shadow-inner">
-                              <span className="text-2xl font-black text-slate-900 dark:text-white leading-none">
-                                {mentor?.score}
-                              </span>
-                              <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 leading-none mt-0.5">
-                                /100
-                              </span>
-                            </div>
-
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md border ${style.badge}`}>
-                                  <span className="material-symbols-outlined text-[12px]">{style.icon}</span>
-                                  {mentor?.scoreBand}
-                                </span>
-
-                                {/* Score trend pill */}
-                                {mentor?.scoreTrend && (
-                                  <span
-                                    className={`inline-flex items-center gap-0.5 text-[10px] font-bold px-2 py-0.5 rounded-md border ${
-                                      mentor.scoreTrend.delta > 0
-                                        ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20'
-                                        : mentor.scoreTrend.delta < 0
-                                        ? 'bg-rose-500/10 text-rose-500 border-rose-500/20'
-                                        : 'bg-slate-200/60 dark:bg-white/5 text-slate-500 border-slate-300/40 dark:border-white/5'
-                                    }`}
-                                    title={`Compared to previous score of ${mentor.scoreTrend.previousScore}`}
-                                  >
-                                    <span className="material-symbols-outlined text-[12px]">
-                                      {mentor.scoreTrend.delta > 0 ? 'trending_up' : mentor.scoreTrend.delta < 0 ? 'trending_down' : 'trending_flat'}
-                                    </span>
-                                    {mentor.scoreTrend.delta > 0 ? `+${mentor.scoreTrend.delta}` : mentor.scoreTrend.delta} pts
-                                  </span>
-                                )}
-                              </div>
-
-                              <p className="text-xs text-slate-600 dark:text-slate-300 font-medium leading-relaxed mt-1.5">
-                                {mentor?.scoreBandSummary || mentor?.explanation}
-                              </p>
+                      <section className="relative overflow-hidden rounded-3xl border border-indigo-500/20 bg-gradient-to-br from-indigo-500/[0.10] via-white to-violet-500/[0.07] p-4 shadow-sm dark:from-indigo-500/[0.14] dark:via-[#131c31] dark:to-violet-500/[0.10] sm:p-5">
+                        <div aria-hidden="true" className="pointer-events-none absolute -right-12 -top-16 h-40 w-40 rounded-full bg-indigo-500/[0.07] blur-2xl" />
+                        <div className="relative flex items-center gap-4">
+                          <div
+                            className="h-[76px] w-[76px] shrink-0 rounded-full p-[4px] shadow-sm"
+                            style={{
+                              background: `conic-gradient(#6366f1 ${scoreValue}%, rgba(148, 163, 184, 0.22) ${scoreValue}% 100%)`,
+                            }}
+                            role="img"
+                            aria-label={`Trust Score ${scoreValue} out of 100`}
+                          >
+                            <div className="flex h-full w-full flex-col items-center justify-center rounded-full bg-white dark:bg-[#111b30]">
+                              <span className="text-[27px] font-black leading-none tracking-tight text-slate-900 dark:text-white">{scoreValue}</span>
+                              <span className="mt-1 text-[9px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">of 100</span>
                             </div>
                           </div>
 
-                          {/* Quick Refresh Icon */}
-                          <button
-                            onClick={() => fetchMentor(true)}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-500 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer flex-shrink-0 self-start"
-                            title="Recalculate score"
-                            aria-label="Refresh Trust Score"
-                          >
-                            <span className="material-symbols-outlined text-[16px]">refresh</span>
-                          </button>
+                          <div className="min-w-0 flex-1">
+                            <p className="mb-1 text-[9px] font-extrabold uppercase tracking-[0.18em] text-slate-400 dark:text-slate-500">Your Trust Score</p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider ${style.badge}`}>
+                                <span className="material-symbols-outlined text-[12px]">{style.icon}</span>
+                                {mentor?.scoreBand}
+                              </span>
+                              {mentor?.scoreTrend && (
+                                <span
+                                  className={`inline-flex items-center gap-0.5 rounded-lg border px-2 py-1 text-[10px] font-bold ${
+                                    mentor.scoreTrend.delta > 0
+                                      ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-500'
+                                      : mentor.scoreTrend.delta < 0
+                                      ? 'border-rose-500/20 bg-rose-500/10 text-rose-500'
+                                      : 'border-slate-300/40 bg-slate-200/60 text-slate-500 dark:border-white/5 dark:bg-white/5'
+                                  }`}
+                                  title={`Compared to previous score of ${mentor.scoreTrend.previousScore}`}
+                                >
+                                  <span className="material-symbols-outlined text-[12px]">
+                                    {mentor.scoreTrend.delta > 0 ? 'trending_up' : mentor.scoreTrend.delta < 0 ? 'trending_down' : 'trending_flat'}
+                                  </span>
+                                  {mentor.scoreTrend.delta > 0 ? `+${mentor.scoreTrend.delta}` : mentor.scoreTrend.delta} pts
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-2 text-[11px] font-medium leading-relaxed text-slate-600 dark:text-slate-300">
+                              {mentor?.scoreBandSummary || mentor?.explanation}
+                            </p>
+                          </div>
                         </div>
-                      </div>
+
+                        <div className="relative mt-4">
+                          <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                            <span>Score progress</span>
+                            <span className="tabular-nums">{scoreValue} / 100</span>
+                          </div>
+                          <div
+                            className="h-2 overflow-hidden rounded-full bg-slate-200/80 dark:bg-white/10"
+                            role="progressbar"
+                            aria-label="Trust Score progress"
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={scoreValue}
+                          >
+                            <div
+                              className={`h-full rounded-full bg-gradient-to-r ${style.gradient} transition-all duration-500`}
+                              style={{ width: `${scoreValue}%` }}
+                            />
+                          </div>
+                        </div>
+                      </section>
                     );
                   })()}
-
-                  {/* Contextual Action Pills */}
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      onClick={() => handleQuickAction('explain')}
-                      className="flex flex-col items-center justify-center gap-1 p-2.5 rounded-xl bg-white dark:bg-[#131c31] hover:bg-indigo-50 dark:hover:bg-indigo-950/30 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 transition-all cursor-pointer shadow-xs group"
-                    >
-                      <span className="material-symbols-outlined text-[18px] text-indigo-500 group-hover:scale-110 transition-transform">chat</span>
-                      <span className="text-[10.5px] font-bold">Explain Score</span>
-                    </button>
-                    <button
-                      onClick={() => handleQuickAction('settle')}
-                      className="flex flex-col items-center justify-center gap-1 p-2.5 rounded-xl bg-white dark:bg-[#131c31] hover:bg-indigo-50 dark:hover:bg-indigo-950/30 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 transition-all cursor-pointer shadow-xs group"
-                    >
-                      <span className="material-symbols-outlined text-[18px] text-indigo-500 group-hover:scale-110 transition-transform">bolt</span>
-                      <span className="text-[10.5px] font-bold">Settle Guide</span>
-                    </button>
-                    <button
-                      onClick={() => handleQuickAction('history')}
-                      className={`flex flex-col items-center justify-center gap-1 p-2.5 rounded-xl border transition-all cursor-pointer shadow-xs group ${
-                        activeHistoryTab === 'history'
-                          ? 'bg-indigo-500/10 border-indigo-500/40 text-indigo-600 dark:text-indigo-400'
-                          : 'bg-white dark:bg-[#131c31] hover:bg-indigo-50 dark:hover:bg-indigo-950/30 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200'
-                      }`}
-                    >
-                      <span className="material-symbols-outlined text-[18px] text-indigo-500 group-hover:scale-110 transition-transform">history</span>
-                      <span className="text-[10.5px] font-bold">Score Ledger</span>
-                    </button>
-                  </div>
 
                   {/* Sub-Navigation Tabs */}
                   <div className="flex items-center bg-slate-200/50 dark:bg-white/5 p-1 rounded-xl text-[10.5px] font-bold">
@@ -632,7 +596,7 @@ export default function FinancialMentorWidget() {
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      Factors &amp; Signals
+                      Factors
                     </button>
                     <button
                       onClick={() => setActiveHistoryTab('commitments')}
@@ -657,7 +621,7 @@ export default function FinancialMentorWidget() {
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      Score Ledger
+                      History
                     </button>
                   </div>
 
