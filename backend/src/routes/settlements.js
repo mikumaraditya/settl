@@ -664,7 +664,7 @@ router.post("/confirm", protect, async (req, res) => {
         to: req.user.id,
         status: "pending",
       },
-      { $set: { status: "confirmed" } },
+      { $set: { status: "confirmed", confirmedAt: new Date() } },
       { new: true },
     );
 
