@@ -45,7 +45,17 @@ const settlementSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
-    // Optional payer-reported transfer timestamp. It is only scored after receiver confirmation.\n    paidAt: {\n      type: Date,\n      default: null,\n    },\n    // Immutable completion timestamp captured by the receiver confirmation transition.\n    confirmedAt: {\n      type: Date,\n      default: null,\n    },\n    rejectionReason: {
+    // Optional payer-reported transfer date. It is scored only after confirmation.
+    paidAt: {
+      type: Date,
+      default: null,
+    },
+    // Immutable timestamp captured on the receiver's confirmation transition.
+    confirmedAt: {
+      type: Date,
+      default: null,
+    },
+    rejectionReason: {
       type: String,
       default: null,
     },

@@ -78,9 +78,16 @@ const completeLinkedSchedule = async (settlement, actorId) => {
   return linkedSchedule;
 };
 
-const restoreLinkedSchedule = async (settlementId) => SettlementSchedule.updateOne(
+const restoreLinkedSchedule = async (settlementId, attemptStatus) => SettlementSchedule.updateOne(
   { paymentSettlement: settlementId, status: "payment_pending", active: true },
-  { $set: { status: "accepted", paymentSettlement: null } },
+  {
+    $set: {
+      status: "accepted",
+      paymentSettlement: null,
+      lastPaymentAttemptStatus: attemptStatus,
+      lastPaymentAttemptAt: new Date(),
+    },
+  },
 );
 const getDateInTimeZone = (timeZone) => {
   try {
@@ -160,7 +167,7 @@ export async function autoExpirePendingSettlements(groupId = null) {
       // accepted schedule so the payer can retry without renegotiating.
       await SettlementSchedule.updateOne(
         { paymentSettlement: expired._id, status: "payment_pending", active: true },
-        { $set: { status: "accepted", paymentSettlement: null } },
+        { $set: { status: "accepted", paymentSettlement: null, lastPaymentAttemptStatus: "expired", lastPaymentAttemptAt: new Date() } },
       );
 
       await ActivityLog.create({
@@ -336,7 +343,15 @@ router.post("/settle", protect, async (req, res) => {
       return res.status(400).json({ message: "Invalid settlement idempotency key" });
     }
 
-    let paidAt = null;\n    if (body.paidAt !== undefined && body.paidAt !== null && body.paidAt !== "") {\n      const parsedPaidAt = new Date(body.paidAt);\n      if (Number.isNaN(parsedPaidAt.getTime()) || parsedPaidAt.getTime() > Date.now()) {\n        return res.status(400).json({ message: "Payment date must be valid and cannot be in the future." });\n      }\n      paidAt = parsedPaidAt;\n    }\n\n    let upiReference = null;
+    let paidAt = null;
+    if (body.paidAt !== undefined && body.paidAt !== null && body.paidAt !== "") {
+      const parsedPaidAt = new Date(body.paidAt);
+      if (Number.isNaN(parsedPaidAt.getTime()) || parsedPaidAt.getTime() > Date.now()) {
+        return res.status(400).json({ message: "Payment date must be valid and cannot be in the future." });
+      }
+      paidAt = parsedPaidAt;
+    }
+
     if (body.upiReference !== undefined && body.upiReference !== null) {
       if (typeof body.upiReference !== "string") {
         return res.status(400).json({ message: "UPI reference must be text." });
@@ -372,7 +387,8 @@ router.post("/settle", protect, async (req, res) => {
         from: req.user.id,
         to: toUserId.toString(),
         amountPaise: amountInPaise,
-        scheduleId: scheduleId ? scheduleId.toString() : null,\n        paidAt: paidAt ? paidAt.toISOString() : null,
+        scheduleId: scheduleId ? scheduleId.toString() : null,
+        paidAt: paidAt ? paidAt.toISOString() : null,
       })).digest("hex")
       : null;
 
@@ -505,7 +521,7 @@ router.post("/settle", protect, async (req, res) => {
       }
       linkedSchedule = await SettlementSchedule.findOneAndUpdate(
         { _id: scheduleId, group: groupId, from: req.user.id, to: toUserId, status: "accepted", active: true },
-        { $set: { status: "payment_pending" } },
+        { $set: { status: "payment_pending", lastPaymentAttemptStatus: null, lastPaymentAttemptAt: null } },
         { new: true },
       );
       if (!linkedSchedule) {
@@ -523,6 +539,7 @@ router.post("/settle", protect, async (req, res) => {
         amount,
         status: "pending",
         dueDate: defaultDueDate,
+        ...(paidAt ? { paidAt } : {}),
         upiReference,
         // Preserve the accepted schedule's ledger snapshot and include any
         // additional group ledger rows present when this payment is recorded.

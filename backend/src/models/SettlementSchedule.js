@@ -69,6 +69,17 @@ const settlementScheduleSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Failed attempts do not prove a missed repayment; retain the audit state
+    // so a restored schedule is not automatically treated as overdue.
+    lastPaymentAttemptStatus: {
+      type: String,
+      enum: ["cancelled", "rejected", "expired"],
+      default: null,
+    },
+    lastPaymentAttemptAt: {
+      type: Date,
+      default: null,
+    },
     paymentSettlement: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Settlement",
