@@ -2,27 +2,47 @@ import Expense from "../models/Expense.js";
 import Group from "../models/Group.js";
 import Settlement from "../models/Settlement.js";
 import SettlementSchedule from "../models/SettlementSchedule.js";
-import { computeRepaymentTrustScore, getCalendarDayDifference, getRepaymentTimingPoints, TRUST_SCORE_MIN_REPAYMENTS } from "../utils/financialMentor.js";
+import {
+  computeRepaymentTrustScore,
+  getRepaymentTimingPoints,
+  TRUST_SCORE_MIN_REPAYMENTS,
+} from "../utils/financialMentor.js";
 
 const idOf = (value) => value?._id?.toString?.() || value?.toString?.() || null;
+
+const getDateInTimeZone = (value, timeZone = "UTC") => {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: typeof timeZone === "string" && timeZone.trim() ? timeZone : "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    return values.year + "-" + values.month + "-" + values.day;
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+};
 
 export const getOverdueRepaymentSchedules = (schedules = [], now = new Date()) => {
   const reference = now instanceof Date ? now : new Date(now);
   if (Number.isNaN(reference.getTime())) return [];
-  return (Array.isArray(schedules) ? schedules : []).filter((schedule) => {
-    if (!schedule?.active || schedule.status !== "accepted" || !schedule.dueDate) return false;
-    const due = new Date(schedule.dueDate);
-    if (Number.isNaN(due.getTime())) return false;
-    const dueOnly = due.toISOString().slice(0, 10);
-    const todayOnly = reference.toLocaleDateString("en-CA", { timeZone: schedule.timeZone || "UTC" });
-    return dueOnly < todayOnly;
-  }).map((schedule) => {
-    const todayOnly = reference.toLocaleDateString("en-CA", { timeZone: schedule.timeZone || "UTC" });
+  return (Array.isArray(schedules) ? schedules : []).flatMap((schedule) => {
+    if (!schedule?.active || schedule.status !== "accepted" || !schedule.dueDate || schedule.paymentSettlement) return [];
+    // A cancelled, rejected or expired attempt is not evidence of dishonesty.
+    // Leave the agreement visible/retryable, but do not penalise based on the
+    // other member's non-response or disputed confirmation.
+    if (["cancelled", "rejected", "expired"].includes(schedule.lastPaymentAttemptStatus)) return [];
     const dueOnly = new Date(schedule.dueDate).toISOString().slice(0, 10);
-    return {
-      ...schedule,
-      overdueDays: Math.max(0, Math.round((Date.parse(todayOnly + "T00:00:00Z") - Date.parse(dueOnly + "T00:00:00Z")) / 86400000)),
-    };
+    const localToday = getDateInTimeZone(reference, schedule.timeZone || "UTC");
+    if (!localToday || dueOnly >= localToday) return [];
+    const overdueDays = Math.max(1, Math.round(
+      (Date.parse(localToday + "T00:00:00.000Z") - Date.parse(dueOnly + "T00:00:00.000Z")) / 86400000,
+    ));
+    return [{ ...schedule, overdueDays }];
   });
 };
 
@@ -32,9 +52,10 @@ export const getTrustScoreAdjustments = (report) => ({
 });
 
 /**
- * Canonical Trust Score: confirmed repayments plus accepted, genuinely overdue
- * agreements. Payment-pending schedules are excluded while receiver confirmation
- * is outstanding. All API, leaderboard, report and Finn consumers call this.
+ * The one Trust Score source for the report API, group leaderboard and Finn.
+ * Only schedule-linked confirmed repayments have an agreed due date. The
+ * system-generated dueDate on an immediate payment request is not treated as
+ * an agreement and cannot manufacture early-payment credit.
  */
 export async function getTrustScoreForUser(userId, referenceDate = new Date()) {
   const userKey = idOf(userId) || String(userId);
@@ -49,6 +70,7 @@ export async function getTrustScoreForUser(userId, referenceDate = new Date()) {
       explanation: "New – Not enough repayment history",
       minimumRepayments: TRUST_SCORE_MIN_REPAYMENTS,
       eligibleRepayments: 0,
+      scoredCommitments: 0,
       activity: { settlements: 0, groups: 0 },
       deductions: [],
       bonuses: [],
@@ -56,91 +78,75 @@ export async function getTrustScoreForUser(userId, referenceDate = new Date()) {
       outcomes: [],
       overdueRepaymentCount: 0,
       overduePenaltyPoints: 0,
+      signals: { eligibleRepayments: 0, overdueRepaymentCount: 0, overduePenaltyPoints: 0 },
     };
   }
 
-  const [settlements, schedules] = await Promise.all([
+  const [settlements, schedules, upfrontExpenses] = await Promise.all([
     Settlement.find({ group: { $in: groupIds }, from: userKey })
-      .select("_id status dueDate updatedAt confirmedAt sourceExpenseIds")
+      .select("_id status amount dueDate createdAt updatedAt confirmedAt paidAt")
       .lean(),
     SettlementSchedule.find({ group: { $in: groupIds }, from: userKey })
-      .select("_id status dueDate timeZone active paymentSettlement completedAt sourceExpenseIds")
+      .select("_id group status dueDate timeZone active paymentSettlement completedAt lastPaymentAttemptStatus lastPaymentAttemptAt")
+      .lean(),
+    Expense.find({ group: { $in: groupIds }, paidBy: userKey })
+      .select("_id paidBy splits createdAt")
       .lean(),
   ]);
-  const schedulesByPayment = new Map(schedules.filter((item) => item.paymentSettlement)
-    .map((item) => [idOf(item.paymentSettlement), item]));
 
-  const completed = settlements.filter((item) => item.status === "confirmed").map((settlement) => {
-    const schedule = schedulesByPayment.get(idOf(settlement._id));
+  const schedulesBySettlement = new Map(schedules
+    .filter((schedule) => schedule.paymentSettlement)
+    .map((schedule) => [idOf(schedule.paymentSettlement), schedule]));
+
+  const completed = settlements.filter((settlement) => settlement.status === "confirmed").map((settlement) => {
+    const schedule = schedulesBySettlement.get(idOf(settlement._id));
     return {
-      ...settlement,
-      dueDate: schedule?.dueDate || settlement.dueDate,
+      _id: settlement._id,
+      status: settlement.status,
+      amount: settlement.amount,
+      // Only accepted schedule dates are considered mutually agreed deadlines.
+      agreedDueDate: schedule?.dueDate || null,
       timeZone: schedule?.timeZone || "UTC",
-      confirmedAt: settlement.confirmedAt || settlement.updatedAt,
+      // paidAt is a future-safe explicit payment timestamp; legacy rows fall
+      // back to the immutable confirmation time, then linked schedule completion.
+      paidAt: settlement.paidAt || settlement.confirmedAt || schedule?.completedAt || settlement.updatedAt,
       kind: "confirmed",
     };
   });
 
-  const today = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
-  const todayOnly = Number.isNaN(today.getTime()) ? new Date().toISOString().slice(0, 10) : today.toISOString().slice(0, 10);
-  const overdueUnpaid = schedules.filter((schedule) => {
-    if (schedule.status !== "accepted" || !schedule.active || !schedule.dueDate) return false;
-    if (schedule.paymentSettlement) return false;
-    const dueOnly = new Date(schedule.dueDate).toISOString().slice(0, 10);
-    const localToday = today.toLocaleDateString("en-CA", { timeZone: schedule.timeZone || "UTC" });
-    return dueOnly < localToday;
-  }).map((schedule) => {
-    const localToday = today.toLocaleDateString("en-CA", { timeZone: schedule.timeZone || "UTC" });
-    const dueOnly = new Date(schedule.dueDate).toISOString().slice(0, 10);
-    const daysLate = Math.max(1, Math.round((Date.parse(localToday + "T00:00:00Z") - Date.parse(dueOnly + "T00:00:00Z")) / 86400000));
-    // An unpaid commitment never receives positive repayment credit. It is
-    // neutral for days 1–14, then follows the negative late-payment tiers.
-    const points = Math.min(0, getRepaymentTimingPoints(daysLate));
-    return {
-      _id: "overdue-schedule:" + idOf(schedule._id),
-      status: "confirmed",
-      dueDate: schedule.dueDate,
-      confirmedAt: new Date(localToday + "T12:00:00Z"),
-      timeZone: schedule.timeZone || "UTC",
-      forcedTimingPoints: points,
-      kind: "overdue_unpaid",
-    };
+  const overdueSchedules = getOverdueRepaymentSchedules(schedules, referenceDate);
+  const overdueUnpaid = overdueSchedules.map((schedule) => ({
+    _id: "overdue-schedule:" + idOf(schedule._id),
+    status: "unpaid_overdue",
+    kind: "unpaid_overdue",
+    dueDate: schedule.dueDate,
+    timeZone: schedule.timeZone || "UTC",
+    daysLate: schedule.overdueDays,
+    amount: schedule.amount,
+  }));
+
+  const report = computeRepaymentTrustScore([...completed, ...overdueUnpaid], {
+    userId: userKey,
+    upfrontExpenses,
   });
-
-  const repaymentInputs = [...completed, ...overdueUnpaid];
-  const sourceExpenseIds = [...new Set(repaymentInputs.flatMap((item) => (item.sourceExpenseIds || []).map(String)))];
-  const upfrontExpenses = sourceExpenseIds.length
-    ? await Expense.find({ _id: { $in: sourceExpenseIds } }).select("_id paidBy splits").lean()
-    : [];
-  const expensesById = new Map(upfrontExpenses.map((item) => [String(item._id), item]));
-
-  const inputs = repaymentInputs.map((item) => {
-    const linkedExpense = (item.sourceExpenseIds || [])
-      .map((id) => expensesById.get(String(id)))
-      .find((expense) => expense && idOf(expense.paidBy) === userKey);
-    return {
-      ...item,
-      upfrontExpenseId: linkedExpense?._id || null,
-      isFullUpfrontPayment: Boolean(linkedExpense),
-      forcedTimingPoints: item.forcedTimingPoints,
-    };
-  });
-
-  const result = computeRepaymentTrustScore(inputs, { userId: userKey, upfrontExpenses });
-  const report = result.status === "ready" ? result : {
-    ...result,
-    scoreBandSummary: result.scoreBandSummary || "Not enough repayment history to calculate a fair Trust Score.",
-  };
+  const deductions = report.deductions || [];
+  const bonuses = report.bonuses || [];
   return {
     ...report,
+    deductions,
+    bonuses,
     activity: {
       settlements: settlements.length,
       confirmedSettlements: settlements.filter((item) => item.status === "confirmed").length,
-      overdueUnpaidCommitments: overdueUnpaid.length,
       groups: groups.length,
     },
-    overdueRepaymentCount: overdueUnpaid.length,
-    overduePenaltyPoints: overdueUnpaid.reduce((sum, item) => sum + Math.abs(item.forcedTimingPoints || 0), 0),
+    overdueRepaymentCount: report.overdueRepaymentCount || 0,
+    overduePenaltyPoints: report.overduePenaltyPoints || 0,
+    signals: report.signals || {
+      eligibleRepayments: report.eligibleRepayments || 0,
+      overdueRepaymentCount: report.overdueRepaymentCount || 0,
+      overduePenaltyPoints: report.overduePenaltyPoints || 0,
+    },
     primaryFocus: "Repay commitments by their agreed due dates.",
   };
 }
