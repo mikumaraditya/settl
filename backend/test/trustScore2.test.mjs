@@ -110,6 +110,44 @@ async function runTrustScore2Tests() {
     console.log("  PASS: Acknowledgment gating and +1/expense, max +5 bonus");
   }
 
+  // TEST 0G: A newly initiated, unconfirmed repayment must not receive success credit
+  // during its three-day grace period. Receiver confirmation is the success signal.
+  console.log("\\n[TEST 0G] Pending repayment grace period does not inflate Trust Score");
+  {
+    const referenceDate = new Date("2026-11-28T12:00:00.000Z");
+    const expenseGroup = "trust-score-pending-grace-group";
+    const expenses = [
+      { personalShare: 100, isPaidByUser: false, splitType: "exact", group: expenseGroup, createdAt: new Date("2026-09-20T12:00:00.000Z") },
+      { personalShare: 100, isPaidByUser: false, splitType: "exact", group: expenseGroup, createdAt: new Date("2026-10-20T12:00:00.000Z") },
+      { personalShare: 100, isPaidByUser: false, splitType: "exact", group: expenseGroup, createdAt: new Date("2026-11-20T12:00:00.000Z") },
+    ];
+    const baseline = computeMentorReport([], expenses, [], [], referenceDate);
+    const pendingSettlements = [
+      { status: "pending", group: expenseGroup, createdAt: new Date("2026-11-27T12:00:00.000Z") },
+      { status: "pending", group: expenseGroup, createdAt: new Date("2026-11-28T11:00:00.000Z") },
+    ];
+    const duringGrace = computeMentorReport(pendingSettlements, expenses, [], [], referenceDate);
+    const confirmedSettlements = pendingSettlements.map((settlement) => ({
+      ...settlement,
+      status: "confirmed",
+    }));
+    const afterConfirmation = computeMentorReport(confirmedSettlements, expenses, [], [], referenceDate);
+
+    if (
+      duringGrace.score !== baseline.score ||
+      duringGrace.signalBreakdown.some((signal) => signal.key === "repaymentReliability") ||
+      afterConfirmation.score <= duringGrace.score ||
+      afterConfirmation.signals.confirmedSettlements !== 2
+    ) {
+      throw new Error(`Fresh pending repayments must be neutral and confirmed repayments must count as positive evidence: ${JSON.stringify({
+        baseline: { score: baseline.score, signals: baseline.signals },
+        duringGrace: { score: duringGrace.score, signals: duringGrace.signals },
+        afterConfirmation: { score: afterConfirmation.score, signals: afterConfirmation.signals },
+      })}`);
+    }
+    console.log("  PASS: Fresh pending requests do not inflate the score; receiver-confirmed repayments improve repayment evidence");
+  }
+
   // TEST 0A: ISO week keys correctly handle year boundaries.
   console.log("\\n[TEST 0A] ISO week key year-boundary regression");
   {
