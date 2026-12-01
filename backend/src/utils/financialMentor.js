@@ -146,7 +146,7 @@ export function computeMentorReport(settlements = [], personalExpenses = [], rej
     let weightedGapSum = 0;
     let weightedInitiativeSum = 0;
 
-    eligibleSettlements.forEach((s) => {
+    assessedSettlements.forEach((s) => {
       const settlementGroup = s.group ? s.group.toString() : "";
       const settlementTime = new Date(s.createdAt);
 
