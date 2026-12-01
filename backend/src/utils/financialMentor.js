@@ -55,195 +55,428 @@ export function calculateUpfrontContributionBonus(expenses = [], userId = null) 
   return Math.min(5, qualifyingCount);
 }
 
-export const TRUST_SCORE_MIN_REPAYMENTS = 3;
-const DAY_MS = 86400000;
+export function computeMentorReport(settlements = [], personalExpenses = [], rejections = [], overdueCommitments = [], referenceDate = new Date()) {
+  // Ignore malformed timestamps so invalid records cannot crash monthly bucketing
+  // or silently receive full recency credit in Trust Score calculations.
+  const hasValidCreatedAt = (record) => record?.createdAt != null && !Number.isNaN(new Date(record.createdAt).getTime());
+  settlements = settlements.filter(hasValidCreatedAt);
+  personalExpenses = personalExpenses.filter(hasValidCreatedAt);
+  rejections = rejections.filter(hasValidCreatedAt);
+  // Cancelled/rejected requests are audit records, not repayment activity.
+  const eligibleSettlements = settlements.filter((s) => s.status !== "cancelled" && s.status !== "rejected");
+  const hasSettlements = eligibleSettlements.length >= 1;
+  let followThrough = 0;
+  let settlementInitiative = 0;
+  let averageInitiativeHours = 14 * 24;
 
-function toDateOnly(value) {
-  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    const date = new Date(value + "T00:00:00.000Z");
-    return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? null : value;
+  // Recency and monthly weighting must age against the actual current/reference date,
+  // not the newest transaction in a user's history.
+  const refDate = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+
+  if (hasSettlements) {
+    // 2. Follow-Through: confirmed settlements / total settlements, weighted by recency & staleness.
+    //
+    // Interaction of Recency Weight and Staleness Credit:
+    // - Recency weighting (weight: 1.0 / 0.5 / 0.2) controls the MAGNITUDE of a transaction's overall impact on the followThrough rating.
+    // - Staleness credit (credit: 1.0 -> 0.0) controls the VALUE/CREDIT of unconfirmed settlements based on how long they have been pending.
+    //
+    // These two axes compose without double-discounting anomalies:
+    // For example, if a settlement is 100 days old and still pending:
+    // - Recency weight is 0.2 (low overall impact).
+    // - Staleness credit factor is 0.0 (treated as fully unconfirmed/unpaid).
+    // - Contribution to total sum is 0.2, and to confirmed sum is 0.2 * 0 = 0.
+    // This correctly drags the score down, but because its recency weight is small (0.2), it has a smaller drag on the ratio than a fresh unconfirmed settlement.
+    // This allows old behavior to decay gracefully while still correctly penalizing unresolved status.
+    let weightedConfirmedSum = 0;
+    let weightedTotalSum = 0;
+
+    eligibleSettlements.forEach((s) => {
+      if (s.status === "cancelled" || s.status === "rejected") return;
+
+      const ageDays = Math.max(0, (refDate - new Date(s.createdAt)) / 864e5);
+      
+      // A. Recency weight:
+      let weight = 1.0;
+      if (ageDays > 90) {
+        weight = 0.2;
+      } else if (ageDays > 30) {
+        weight = 0.5;
+      }
+
+      // B. Staleness credit factor for pending settlements:
+      // - Confirmed: 100% credit
+      // - Pending < 3 days: 100% credit (grace period, neutral)
+      // - Pending 3-14 days: scales linearly from 100% down to 0% credit
+      // - Pending > 14 days: 0% credit (full penalty)
+      let credit;
+      const isConfirmed = !s.status || s.status === "confirmed";
+      if (isConfirmed) {
+        credit = 1.0;
+      } else {
+        if (ageDays < 3) {
+          credit = 1.0;
+        } else if (ageDays <= 14) {
+          credit = 1.0 - (ageDays - 3) / 11;
+        } else {
+          credit = 0.0;
+        }
+      }
+
+      weightedTotalSum += weight;
+      weightedConfirmedSum += weight * credit;
+    });
+
+    followThrough = weightedTotalSum > 0 ? (weightedConfirmedSum / weightedTotalSum) * 100 : 100;
+
+    // 3. Settlement Initiative: average time between a group's prior expense and the settlement request
+    // Recency weighted similarly to followThrough.
+    let weightedGapSum = 0;
+    let weightedInitiativeSum = 0;
+
+    eligibleSettlements.forEach((s) => {
+      const settlementGroup = s.group ? s.group.toString() : "";
+      const settlementTime = new Date(s.createdAt);
+
+      // Find prior expenses in the same group (created at or before the settlement)
+      const priorExpenses = personalExpenses.filter((e) => {
+        const expenseGroup = e.group ? e.group.toString() : "";
+        return expenseGroup === settlementGroup && new Date(e.createdAt) <= settlementTime;
+      });
+
+      if (priorExpenses.length > 0) {
+        // Find most recent prior expense
+        const mostRecentExpense = priorExpenses.reduce((latest, current) => {
+          return new Date(current.createdAt) > new Date(latest.createdAt) ? current : latest;
+        }, priorExpenses[0]);
+
+        const gapHours = Math.max(0, (settlementTime - new Date(mostRecentExpense.createdAt)) / 36e5);
+
+        // Recency weight for this settlement
+        const ageDays = Math.max(0, (refDate - settlementTime) / 864e5);
+        let weight = 1.0;
+        if (ageDays > 90) {
+          weight = 0.2;
+        } else if (ageDays > 30) {
+          weight = 0.5;
+        }
+
+        weightedGapSum += weight * gapHours;
+        weightedInitiativeSum += weight;
+      }
+    });
+
+    if (weightedInitiativeSum > 0) {
+      averageInitiativeHours = weightedGapSum / weightedInitiativeSum;
+      settlementInitiative = clamp(100 - (averageInitiativeHours / (14 * 24)) * 100, 0, 100);
+    } else {
+      // Handle edge case where no prior expense exists in any group cleanly (default to 100)
+      settlementInitiative = 100;
+      averageInitiativeHours = 0;
+    }
   }
-  if (value == null) return null;
-  const date = value instanceof Date ? value : new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
-}
 
-export function getCalendarDayDifference(dueDate, paidAt, timeZone = "UTC") {
-  const dueOnly = toDateOnly(dueDate);
-  const paid = paidAt instanceof Date ? paidAt : new Date(paidAt);
-  if (!dueOnly || Number.isNaN(paid.getTime())) return null;
-  let paidOnly;
-  try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: typeof timeZone === "string" && timeZone.trim() ? timeZone : "UTC",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(paid);
-    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-    paidOnly = values.year + "-" + values.month + "-" + values.day;
-  } catch {
-    paidOnly = paid.toISOString().slice(0, 10);
-  }
-  return Math.round((Date.parse(paidOnly + "T00:00:00.000Z") - Date.parse(dueOnly + "T00:00:00.000Z")) / DAY_MS);
-}
+  // 4. Spending Consistency: recency-weighted monthly variance
+  // Expense buckets are UTC month strings, so recency weights must use UTC too.
+  const refYear = refDate.getUTCFullYear();
+  const refMonth = refDate.getUTCMonth();
 
-export function getRepaymentTimingPoints(daysLate) {
-  if (!Number.isInteger(daysLate)) return null;
-  if (daysLate <= -15) return 10;
-  if (daysLate <= -8) return 8;
-  if (daysLate <= -1) return 6;
-  if (daysLate === 0) return 4;
-  if (daysLate <= 7) return 2;
-  if (daysLate <= 14) return 0;
-  if (daysLate <= 30) return -4;
-  return -8;
-}
+  const monthlyTotals = {};
+  let equalSplitCount = 0;
+  let unequalSplitCount = 0;
 
-function qualifiesForFullUpfrontBonus(expense, userId) {
-  if (!expense || !Array.isArray(expense.splits)) return false;
-  const payerId = expense.paidBy && (expense.paidBy._id || expense.paidBy).toString();
-  if (!payerId || payerId !== String(userId)) return false;
-  const otherShares = expense.splits.filter((split) => {
-    const splitId = split.user && (split.user._id || split.user).toString();
-    return splitId && splitId !== payerId && Number(split.amount) > 0;
+  personalExpenses.forEach((expense) => {
+    // Only count expenses where user has a personal split share for consistency variance
+    if (expense.personalShare <= 0) return;
+
+    const month = new Date(expense.createdAt).toISOString().slice(0, 7);
+    const isEqual = !expense.splitType || expense.splitType === "equal";
+    
+    if (isEqual) {
+      equalSplitCount++;
+    } else {
+      unequalSplitCount++;
+    }
+
+    // Weight equal splits at 0.5x (mostly reflect group spending choices), and exact/percentage at 1.0x (reflect direct individual behavior)
+    const splitWeight = isEqual ? 0.5 : 1.0;
+    const weightedShare = expense.personalShare * splitWeight;
+
+    monthlyTotals[month] = (monthlyTotals[month] || 0) + weightedShare;
   });
-  return otherShares.length > 0 && otherShares.every((split) => split.acknowledged === true);
-}
 
-/**
- * Canonical outcome calculation. Each confirmed repayment contributes once,
- * irrespective of monetary amount. Pending and disputed requests are neutral.
- */
-export function computeRepaymentTrustScore(repayments = [], options = {}) {
-  const userId = options.userId == null ? null : String(options.userId);
-  const upfrontExpenses = Array.isArray(options.upfrontExpenses) ? options.upfrontExpenses : [];
-  const expensesById = new Map(upfrontExpenses.map((expense) => [String(expense._id), expense]));
-  const seen = new Set();
-  const outcomes = [];
+  const monthsData = Object.entries(monthlyTotals).map(([monthStr, total]) => {
+    const [year, month] = monthStr.split("-").map(Number);
+    const diffMonths = (refYear - year) * 12 + (refMonth - (month - 1));
+    let weight = 1.0;
+    if (diffMonths > 2) {
+      weight = 0.3;
+    } else if (diffMonths > 1) {
+      weight = 0.6;
+    }
+    return { total, weight };
+  });
 
-  for (const repayment of Array.isArray(repayments) ? repayments : []) {
-    if (!repayment || repayment.status !== "confirmed") continue;
-    const id = repayment._id && repayment._id.toString
-      ? repayment._id.toString()
-      : repayment.id && repayment.id.toString ? repayment.id.toString() : null;
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    const dueDate = repayment.agreedDueDate || repayment.dueDate;
-    const paidAt = repayment.confirmedAt || repayment.completedAt || repayment.updatedAt;
-    const daysLate = getCalendarDayDifference(dueDate, paidAt, repayment.timeZone || "UTC");
-    const basePoints = getRepaymentTimingPoints(daysLate);
-    if (basePoints === null) continue;
+  const sumWeights = monthsData.reduce((sum, m) => sum + m.weight, 0);
+  const weightedMean = sumWeights > 0
+    ? monthsData.reduce((sum, m) => sum + m.weight * m.total, 0) / sumWeights
+    : 0;
 
-    const upfrontExpenseId = repayment.upfrontExpenseId == null ? null : String(repayment.upfrontExpenseId);
-    const upfrontExpense = upfrontExpenseId ? expensesById.get(upfrontExpenseId) : null;
-    const upfrontBonusApplied = basePoints > 0
-      && repayment.isFullUpfrontPayment === true
-      && userId !== null
-      && qualifiesForFullUpfrontBonus(upfrontExpense, userId);
-    outcomes.push({
-      repaymentId: id,
-      daysLate,
-      basePoints,
-      points: upfrontBonusApplied ? basePoints * 1.1 : basePoints,
-      upfrontBonusApplied,
-      dueDate: toDateOnly(dueDate),
-      paidAt: new Date(paidAt).toISOString(),
+  let weightedVariance = 0;
+  if (sumWeights > 0) {
+    weightedVariance = monthsData.reduce((sum, m) => sum + m.weight * ((m.total - weightedMean) ** 2), 0) / sumWeights;
+  }
+  const weightedStdDev = Math.sqrt(weightedVariance);
+  const coefficientOfVariation = weightedMean
+    ? weightedStdDev / weightedMean
+    : 1;
+
+  let consistency = clamp(100 * (1 - coefficientOfVariation), 0, 100);
+
+  // Confidence reduction mechanism for equal-split-heavy datasets:
+  // If user splits are mostly equal, scale consistency by confidence multiplier [0.6 - 1.0]
+  const totalExpensesCount = equalSplitCount + unequalSplitCount;
+  const confidenceMultiplier = totalExpensesCount > 0
+    ? (0.6 + 0.4 * (unequalSplitCount / totalExpensesCount))
+    : 1.0;
+  consistency = clamp(consistency * confidenceMultiplier, 0, 100);
+
+  // 4b. Upfront Contribution Score: recency-weighted upfront payment ratio
+  let weightedPaidSum = 0;
+  let weightedTotalInvolvedSum = 0;
+
+  personalExpenses.forEach((expense) => {
+    const ageDays = Math.max(0, (refDate - new Date(expense.createdAt)) / 864e5);
+    let weight = 1.0;
+    if (ageDays > 90) {
+      weight = 0.2;
+    } else if (ageDays > 30) {
+      weight = 0.5;
+    }
+
+    weightedTotalInvolvedSum += weight;
+    if (expense.isPaidByUser) {
+      weightedPaidSum += weight;
+    }
+  });
+
+  const contributionScore = weightedTotalInvolvedSum > 0
+    ? (weightedPaidSum / weightedTotalInvolvedSum) * 100
+    : 0;
+  const contribution = clamp(contributionScore, 0, 100);
+
+  // 5. Reliability Incidents (rejection penalty by receivers)
+  // Recency weighted: rejections from <= 30 days have weight 1.0, 30-90 days weight 0.5, >90 days weight 0.2.
+  let weightedRejectionsCount = 0;
+  rejections.forEach((r) => {
+    const ageDays = Math.max(0, (refDate - new Date(r.createdAt)) / 864e5);
+    let weight = 1.0;
+    if (ageDays > 90) {
+      weight = 0.2;
+    } else if (ageDays > 30) {
+      weight = 0.5;
+    }
+    weightedRejectionsCount += weight;
+  });
+
+  // Diminishing returns penalty formula: max 50 points penalty
+  const penaltyPoints = Math.round(50 * (1 - Math.exp(-0.4 * weightedRejectionsCount)));
+  const reliabilityScore = Math.max(0, 100 - penaltyPoints);
+  const overdueRepaymentCount = Array.isArray(overdueCommitments) ? overdueCommitments.length : 0;
+  const overduePenaltyPoints = calculateOverduePenaltyPoints(overdueCommitments);
+
+  // Rebalanced score formula:
+  const DIMENSION_CONFIG = {
+    repaymentReliability: { weight: 0.50, minSettlements: 2 },
+    contribution:         { weight: 0.35, minInvolvedExpenses: 3 },
+    consistency:          { weight: 0.15, minActiveMonths: 3 },
+  };
+
+  const activeMonthsCount = Object.keys(monthlyTotals).length;
+  const repaymentQualifies = eligibleSettlements.length >= DIMENSION_CONFIG.repaymentReliability.minSettlements;
+  const contributionQualifies = personalExpenses.length >= DIMENSION_CONFIG.contribution.minInvolvedExpenses;
+  const consistencyQualifies = activeMonthsCount >= DIMENSION_CONFIG.consistency.minActiveMonths;
+
+  const dimensions = {
+    repaymentReliability: repaymentQualifies ? clamp(0.6 * followThrough + 0.4 * settlementInitiative, 0, 100) : null,
+    contribution: contributionQualifies ? contribution : null,
+    consistency: consistencyQualifies ? consistency : null,
+  };
+
+  const qualifying = Object.entries(dimensions).filter(([_, v]) => v !== null);
+
+  let rawScore = 100;
+  if (qualifying.length > 0) {
+    const totalWeight = qualifying.reduce((sum, [key]) => sum + DIMENSION_CONFIG[key].weight, 0);
+    rawScore = qualifying.reduce((sum, [key, value]) => {
+      return sum + (DIMENSION_CONFIG[key].weight / totalWeight) * value;
+    }, 0);
+  }
+
+  let score = rawScore;
+  if (weightedRejectionsCount > 0) {
+    score -= penaltyPoints;
+  }
+  score -= overduePenaltyPoints;
+  const upfrontBonusPoints = calculateUpfrontContributionBonus(personalExpenses);
+  score = clamp(Math.round(score + upfrontBonusPoints), 0, 100);
+
+  let scoreBand = "New";
+  let scoreBandSummary = "Build a history across shared expenses and payments to unlock a fair score.";
+
+  if (qualifying.length > 0 || weightedRejectionsCount > 0 || overdueRepaymentCount > 0) {
+    scoreBand = "At Risk";
+    scoreBandSummary = "Recent payment activity needs attention before others can rely on it.";
+    if (score >= 80) {
+      scoreBand = "Excellent";
+      scoreBandSummary = "A strong record of reliable payments and healthy group activity.";
+    } else if (score >= 60) {
+      scoreBand = "Good";
+      scoreBandSummary = "A dependable record with one or two areas that can improve.";
+    } else if (score >= 40) {
+      scoreBand = "Needs Attention";
+      scoreBandSummary = "A few payment habits need improvement to build confidence with the group.";
+    }
+  }
+
+  // Determine low-confidence status for equal-split-heavy data
+  const isLowConfidence = totalExpensesCount > 0 && (unequalSplitCount / totalExpensesCount) < 0.3;
+  const consistencyDescription = isLowConfidence
+    ? "How steady your shared expenses are month-to-month. (Note: Low confidence as your expenses are mostly equal-split)"
+    : "How steady your shared expenses are month-to-month. (Confidence is high based on individual spending splits)";
+
+  const signalBreakdown = [];
+  if (qualifying.length > 0) {
+    const totalQualifyingWeight = qualifying.reduce((sum, [key]) => sum + DIMENSION_CONFIG[key].weight, 0);
+
+    if (repaymentQualifies) {
+      const normWeight = DIMENSION_CONFIG.repaymentReliability.weight / totalQualifyingWeight;
+      signalBreakdown.push({
+        key: "repaymentReliability",
+        label: "Kept payments",
+        value: Math.round(dimensions.repaymentReliability),
+        weight: Math.round(normWeight * 100) / 100,
+        description: "How reliably you pay people back and get your payments confirmed."
+      });
+    }
+
+    if (contributionQualifies) {
+      const normWeight = DIMENSION_CONFIG.contribution.weight / totalQualifyingWeight;
+      signalBreakdown.push({
+        key: "contribution",
+        label: "Shared-cost support",
+        value: Math.round(dimensions.contribution),
+        weight: Math.round(normWeight * 100) / 100,
+        description: "How often you help by paying a shared cost upfront."
+      });
+    }
+
+    if (consistencyQualifies) {
+      const normWeight = DIMENSION_CONFIG.consistency.weight / totalQualifyingWeight;
+      signalBreakdown.push({
+        key: "consistency",
+        label: "Steady activity",
+        value: Math.round(dimensions.consistency),
+        weight: Math.round(normWeight * 100) / 100,
+        description: consistencyDescription
+      });
+    }
+
+    // Find weakest signal(s) - lowest value among the breakdown items
+    const minValue = Math.min(...signalBreakdown.map(s => s.value));
+    signalBreakdown.forEach(s => {
+      s.isWeakest = s.value === minValue;
     });
   }
 
-  const eligibleRepayments = outcomes.length;
-  if (eligibleRepayments < TRUST_SCORE_MIN_REPAYMENTS) {
-    return {
-      status: "new",
-      score: null,
-      scoreBand: "New",
-      scoreBandSummary: "Not enough repayment history to calculate a fair Trust Score.",
-      explanation: "New – Not enough repayment history",
-      minimumRepayments: TRUST_SCORE_MIN_REPAYMENTS,
-      eligibleRepayments,
-      averageTimingPoints: null,
-      outcomes,
-      upfrontBonusCount: outcomes.filter((outcome) => outcome.upfrontBonusApplied).length,
-      signalBreakdown: [],
-      deductions: [],
-      bonuses: [],
-    };
+  // Add reliabilityIncidents as a separate clearly-flagged override entry (not blended into the same list/weakest calculation)
+  signalBreakdown.push({
+    key: "reliabilityIncidents",
+    label: "Disputed payments",
+    value: Math.round(reliabilityScore),
+    penaltyApplied: penaltyPoints,
+    description: "Payments a receiver said they did not receive. These lower the score."
+  });
+  if (overdueRepaymentCount > 0) {
+    signalBreakdown.push({
+      key: "overdueRepayments",
+      label: "Missed repayment dates",
+      value: Math.max(0, 100 - overduePenaltyPoints),
+      penaltyApplied: overduePenaltyPoints,
+      description: "A lighter penalty applies during the 3-day grace period (1, 2, then 2 points). From Day 4, overdue-tier penalties increase with lateness, combined with diminishing impact and capped at 30. The overdue deduction is removed once the payer records the payment as sent; the receiver still confirms receipt to complete the settlement."
+    });
   }
 
-  const averageTimingPoints = outcomes.reduce((sum, outcome) => sum + outcome.points, 0) / eligibleRepayments;
-  // Linear normalisation: -8 timing points => 0, +10 => 100; zero => 44.4.
-  const score = Math.round(Math.max(0, Math.min(100, ((averageTimingPoints + 8) / 18) * 100)) * 10) / 10;
-
-  let scoreBand = "At Risk";
-  let scoreBandSummary = "Recent repayments indicate that agreed deadlines are often missed.";
-  if (score >= 85) {
-    scoreBand = "Excellent";
-    scoreBandSummary = "A strong record of repaying shared commitments early or on time.";
-  } else if (score >= 70) {
-    scoreBand = "Good";
-    scoreBandSummary = "A dependable record of meeting repayment deadlines.";
-  } else if (score >= 55) {
-    scoreBand = "Needs Attention";
-    scoreBandSummary = "Repayment timing is mixed; paying by agreed dates will improve reliability.";
-  }
-
-  const upfrontBonusPoints = outcomes.reduce((sum, outcome) => sum + outcome.points - outcome.basePoints, 0);
-  const negativePoints = outcomes.reduce((sum, outcome) => sum + Math.max(0, -outcome.basePoints), 0);
-  const signalBreakdown = [{
-    key: "repaymentPunctuality",
-    label: "Repayment punctuality",
-    value: Math.round(Math.max(0, Math.min(100, ((averageTimingPoints + 8) / 18) * 100)) * 10) / 10,
-    description: "Average timing contribution: " + averageTimingPoints.toFixed(2) + " points across " + eligibleRepayments + " confirmed repayments. Each repayment counts equally, regardless of amount.",
-    penaltyApplied: negativePoints,
-    bonusApplied: 0,
-  }];
   if (upfrontBonusPoints > 0) {
     signalBreakdown.push({
-      key: "fullUpfrontBonus",
-      label: "Full upfront payment bonus",
-      value: 100,
-      description: "A 10% multiplier was applied only to positive timing points for a fully acknowledged upfront group expense.",
-      penaltyApplied: 0,
-      bonusApplied: Math.round(upfrontBonusPoints * 100) / 100,
+      key: "upfrontContributionBonus",
+      label: "Acknowledged upfront contribution",
+      value: upfrontBonusPoints,
+      bonusApplied: upfrontBonusPoints,
+      description: "Small capped recognition for paying group expenses upfront after every other member acknowledges their share."
     });
+  }
+
+  // Compute biggest lever (primaryFocus)
+  let primaryFocus = "settlement_speed";
+  if (qualifying.length > 0) {
+    let maxGain = -1;
+    let bestKey = "";
+
+    qualifying.forEach(([key, value]) => {
+      const weight = DIMENSION_CONFIG[key].weight;
+      const gain = (100 - value) * weight;
+      if (gain > maxGain) {
+        maxGain = gain;
+        bestKey = key;
+      }
+    });
+
+    if (bestKey === "repaymentReliability") {
+      if (followThrough <= settlementInitiative) {
+        primaryFocus = "settlement_follow_through";
+      } else {
+        primaryFocus = "settlement_speed";
+      }
+    } else if (bestKey === "contribution") {
+      primaryFocus = "upfront_contribution";
+    } else if (bestKey === "consistency") {
+      primaryFocus = "spending_consistency";
+    }
   }
 
   return {
-    status: "ready",
     score,
     scoreBand,
     scoreBandSummary,
-    explanation: "Based on " + eligibleRepayments + " confirmed repayments and their timing against agreed due dates.",
-    minimumRepayments: TRUST_SCORE_MIN_REPAYMENTS,
-    eligibleRepayments,
-    averageTimingPoints: Math.round(averageTimingPoints * 100) / 100,
-    outcomes,
-    upfrontBonusCount: outcomes.filter((outcome) => outcome.upfrontBonusApplied).length,
     signalBreakdown,
-    deductions: signalBreakdown.filter((signal) => signal.penaltyApplied > 0).map((signal) => ({
-      key: signal.key, label: signal.label, points: signal.penaltyApplied, description: signal.description,
-    })),
-    bonuses: signalBreakdown.filter((signal) => signal.bonusApplied > 0).map((signal) => ({
-      key: signal.key, label: signal.label, points: signal.bonusApplied, description: signal.description,
-    })),
+    primaryFocus,
+    signals: {
+      followThrough: Math.round(followThrough),
+      averageInitiativeHours: Math.round(averageInitiativeHours * 100) / 100,
+      settlementInitiative: Math.round(settlementInitiative),
+      consistency: Math.round(consistency),
+      contribution: Math.round(contribution),
+      reliabilityIncidents: Math.round(reliabilityScore),
+      confirmedSettlements: hasSettlements ? eligibleSettlements.filter((s) => !s.status || s.status === "confirmed").length : 0,
+      totalSettlements: settlements.length,
+      rejectionsCount: rejections.length,
+      overdueRepaymentCount,
+      overduePenaltyPoints
+    }
   };
 }
 
-// Compatibility exports used by mentor reporting; no legacy dimensions affect Trust Score.
-export function calculateOverduePenaltyPoints() { return 0; }
-export function calculateUpfrontContributionBonus() { return 0; }
-
-export function computeMentorReport(settlements = []) {
-  const report = computeRepaymentTrustScore(settlements);
-  return {
-    ...report,
-    score: report.score == null ? 0 : report.score,
-    signals: { confirmedSettlements: report.eligibleRepayments, overdueRepaymentCount: 0, overduePenaltyPoints: 0, rejectionsCount: 0 },
-    primaryFocus: "Repay commitments by their agreed due dates.",
-  };
-}
-
+/**
+ * computeWhatIfProjection — re-runs computeMentorReport with one hypothetical improvement
+ * applied to the weakest qualifying dimension to show the user a concrete score incentive.
+ *
+ * @param {Array} settlements  - same settlements passed to the real report
+ * @param {Array} personalExpenses - same personalExpenses
+ * @param {Array} rejections   - same rejections
+ * @param {string} weakestDimension - "repaymentReliability" | "contribution" | "consistency"
+ * @param {number} currentScore - real score, used to ensure we never project lower
+ * @returns {{ dimension: string, projectedScore: number, delta: number } | null}
+ */
 export function computeWhatIfProjection(settlements, personalExpenses, rejections, weakestDimension, currentScore, overdueCommitments = []) {
   try {
     if (weakestDimension === "repaymentReliability") {

@@ -45,6 +45,12 @@ const settlementSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Immutable timestamp recorded when the receiver confirms receipt. Unlike updatedAt,
+    // it is not changed by later metadata edits or confirmation retries.
+    confirmedAt: {
+      type: Date,
+      default: null,
+    },
     rejectionReason: {
       type: String,
       default: null,
