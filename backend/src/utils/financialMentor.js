@@ -18,7 +18,7 @@ const DAY_MS = 86400000;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
 function toDateOnly(value) {
-  if (typeof value === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(value)) {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
     const date = new Date(value + "T00:00:00.000Z");
     return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? null : value;
   }
@@ -152,26 +152,32 @@ export function computeRepaymentTrustScore(repayments = [], options = {}) {
       upfrontBonusApplied: false,
       dueDate: toDateOnly(dueDate),
       paidAt: new Date(paidAt).toISOString(),
+      sourceExpenseIds: Array.isArray(repayment.sourceExpenseIds) ? repayment.sourceExpenseIds : [],
     });
   }
 
-  // Apply the full-upfront multiplier once per distinct shared expense and once
-  // per positive repayment. No bonus is possible for negative or zero outcomes.
-  const availableExpenseIds = [...uniqueExpenses.keys()];
-  let expenseIndex = 0;
-  const positiveRepayments = [...completedOutcomes]
-    .filter((outcome) => outcome.basePoints > 0)
-    .sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.repaymentId.localeCompare(b.repaymentId));
+  // Apply at most one 10% bonus per positive repayment, and only when
+  // that repayment references the qualifying full-upfront expense in its ledger.
+  const unusedExpenseIds = new Set(uniqueExpenses.keys());
   const bonusRepaymentIds = new Set();
   const upfrontBonusExpenseIds = [];
-  for (const outcome of positiveRepayments) {
-    if (expenseIndex >= availableExpenseIds.length) break;
-    const expenseId = availableExpenseIds[expenseIndex++];
-    outcome.points = outcome.basePoints * 1.10;
-    outcome.upfrontBonusApplied = true;
-    outcome.upfrontExpenseId = expenseId;
-    bonusRepaymentIds.add(outcome.repaymentId);
-    upfrontBonusExpenseIds.push(expenseId);
+  if (completedOutcomes.length >= TRUST_SCORE_MIN_REPAYMENTS) {
+    const positiveRepayments = [...completedOutcomes]
+      .filter((outcome) => outcome.basePoints > 0)
+      .sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.repaymentId.localeCompare(b.repaymentId));
+    for (const outcome of positiveRepayments) {
+      const linkedIds = Array.isArray(outcome.sourceExpenseIds)
+        ? outcome.sourceExpenseIds.map((id) => id?.toString?.() || String(id))
+        : [];
+      const expenseId = linkedIds.find((id) => unusedExpenseIds.has(id));
+      if (!expenseId) continue;
+      unusedExpenseIds.delete(expenseId);
+      outcome.points = outcome.basePoints * 1.10;
+      outcome.upfrontBonusApplied = true;
+      outcome.upfrontExpenseId = expenseId;
+      bonusRepaymentIds.add(outcome.repaymentId);
+      upfrontBonusExpenseIds.push(expenseId);
+    }
   }
 
   const eligibleRepayments = completedOutcomes.length;

@@ -82,15 +82,12 @@ export async function getTrustScoreForUser(userId, referenceDate = new Date()) {
     };
   }
 
-  const [settlements, schedules, upfrontExpenses] = await Promise.all([
+  const [settlements, schedules] = await Promise.all([
     Settlement.find({ group: { $in: groupIds }, from: userKey })
-      .select("_id status amount dueDate createdAt updatedAt confirmedAt paidAt")
+      .select("_id status amount dueDate createdAt updatedAt confirmedAt paidAt sourceExpenseIds")
       .lean(),
     SettlementSchedule.find({ group: { $in: groupIds }, from: userKey })
-      .select("_id group status dueDate timeZone active paymentSettlement completedAt lastPaymentAttemptStatus lastPaymentAttemptAt")
-      .lean(),
-    Expense.find({ group: { $in: groupIds }, paidBy: userKey })
-      .select("_id paidBy splits createdAt")
+      .select("_id group status dueDate timeZone active paymentSettlement completedAt lastPaymentAttemptStatus lastPaymentAttemptAt sourceExpenseIds")
       .lean(),
   ]);
 
@@ -111,6 +108,7 @@ export async function getTrustScoreForUser(userId, referenceDate = new Date()) {
       // back to the immutable confirmation time, then linked schedule completion.
       paidAt: settlement.paidAt || settlement.confirmedAt || schedule?.completedAt || settlement.updatedAt,
       kind: "confirmed",
+      sourceExpenseIds: settlement.sourceExpenseIds || schedule?.sourceExpenseIds || [],
     };
   });
 
@@ -124,6 +122,13 @@ export async function getTrustScoreForUser(userId, referenceDate = new Date()) {
     daysLate: schedule.overdueDays,
     amount: schedule.amount,
   }));
+
+  const linkedExpenseIds = [...new Set(completed.flatMap((item) => (item.sourceExpenseIds || []).map(idOf).filter(Boolean)))];
+  const upfrontExpenses = linkedExpenseIds.length
+    ? await Expense.find({ _id: { $in: linkedExpenseIds }, paidBy: userKey })
+      .select("_id paidBy splits")
+      .lean()
+    : [];
 
   const report = computeRepaymentTrustScore([...completed, ...overdueUnpaid], {
     userId: userKey,
