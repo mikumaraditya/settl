@@ -336,7 +336,7 @@ router.post("/settle", protect, async (req, res) => {
       return res.status(400).json({ message: "Invalid settlement idempotency key" });
     }
 
-    let upiReference = null;
+    let paidAt = null;\n    if (body.paidAt !== undefined && body.paidAt !== null && body.paidAt !== "") {\n      const parsedPaidAt = new Date(body.paidAt);\n      if (Number.isNaN(parsedPaidAt.getTime()) || parsedPaidAt.getTime() > Date.now()) {\n        return res.status(400).json({ message: "Payment date must be valid and cannot be in the future." });\n      }\n      paidAt = parsedPaidAt;\n    }\n\n    let upiReference = null;
     if (body.upiReference !== undefined && body.upiReference !== null) {
       if (typeof body.upiReference !== "string") {
         return res.status(400).json({ message: "UPI reference must be text." });
@@ -372,7 +372,7 @@ router.post("/settle", protect, async (req, res) => {
         from: req.user.id,
         to: toUserId.toString(),
         amountPaise: amountInPaise,
-        scheduleId: scheduleId ? scheduleId.toString() : null,
+        scheduleId: scheduleId ? scheduleId.toString() : null,\n        paidAt: paidAt ? paidAt.toISOString() : null,
       })).digest("hex")
       : null;
 
@@ -775,7 +775,7 @@ const handlePayerCancel = async (req, res) => {
         from: req.user.id,
       });
       if (current?.status === "cancelled") {
-        await restoreLinkedSchedule(current._id);
+        await restoreLinkedSchedule(current._id, "cancelled");
         clearInsightCaches([req.user.id, current.to?.toString()]);
         await recordTrustScoreSnapshot(req.user.id, {
           eventId: `settlement_cancelled:${current._id}`,
@@ -786,7 +786,7 @@ const handlePayerCancel = async (req, res) => {
       return res.status(409).json({ message: "This settlement is no longer pending and cannot be cancelled" });
     }
 
-    await restoreLinkedSchedule(settlement._id);
+    await restoreLinkedSchedule(settlement._id, "cancelled");
 
     await ActivityLog.create({
       group: groupId,
@@ -884,7 +884,7 @@ router.post("/reject", protect, async (req, res) => {
         to: req.user.id,
       }).populate("from", "name");
       if (current?.status === "rejected") {
-        await restoreLinkedSchedule(current._id);
+        await restoreLinkedSchedule(current._id, "rejected");
         clearInsightCaches([fromUserId, req.user.id]);
         await recordTrustScoreSnapshot(fromUserId, {
           eventId: `settlement_rejected:${current._id}`,
@@ -895,7 +895,7 @@ router.post("/reject", protect, async (req, res) => {
       return res.status(409).json({ message: "This settlement is no longer pending and cannot be rejected" });
     }
 
-    await restoreLinkedSchedule(settlement._id);
+    await restoreLinkedSchedule(settlement._id, "rejected");
 
     safeEmit(groupId, "settlement_undone", {
       fromId: fromUserId,
