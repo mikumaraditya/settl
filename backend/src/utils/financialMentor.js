@@ -64,14 +64,27 @@ export function computeMentorReport(settlements = [], personalExpenses = [], rej
   rejections = rejections.filter(hasValidCreatedAt);
   // Cancelled/rejected requests are audit records, not repayment activity.
   const eligibleSettlements = settlements.filter((s) => s.status !== "cancelled" && s.status !== "rejected");
-  const hasSettlements = eligibleSettlements.length >= 1;
-  let followThrough = 0;
-  let settlementInitiative = 0;
-  let averageInitiativeHours = 14 * 24;
 
   // Recency and monthly weighting must age against the actual current/reference date,
   // not the newest transaction in a user's history.
   const refDate = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+  const getSettlementAgeDays = (settlement) =>
+    Math.max(0, (refDate - new Date(settlement.createdAt)) / 864e5);
+
+  // A fresh pending request is inside its neutral grace period: it is neither
+  // a successful repayment nor a failure yet. Only confirmed payments and
+  // unresolved/expired requests that have matured are assessed for follow-through.
+  const assessedSettlements = eligibleSettlements.filter((settlement) => (
+    !settlement.status ||
+    settlement.status === "confirmed" ||
+    settlement.status !== "pending" ||
+    getSettlementAgeDays(settlement) >= 3
+  ));
+
+  const hasSettlements = eligibleSettlements.length >= 1;
+  let followThrough = 0;
+  let settlementInitiative = 0;
+  let averageInitiativeHours = 14 * 24;
 
   if (hasSettlements) {
     // 2. Follow-Through: confirmed settlements / total settlements, weighted by recency & staleness.
@@ -90,10 +103,8 @@ export function computeMentorReport(settlements = [], personalExpenses = [], rej
     let weightedConfirmedSum = 0;
     let weightedTotalSum = 0;
 
-    eligibleSettlements.forEach((s) => {
-      if (s.status === "cancelled" || s.status === "rejected") return;
-
-      const ageDays = Math.max(0, (refDate - new Date(s.createdAt)) / 864e5);
+    assessedSettlements.forEach((s) => {
+      const ageDays = getSettlementAgeDays(s);
       
       // A. Recency weight:
       let weight = 1.0;
@@ -103,30 +114,32 @@ export function computeMentorReport(settlements = [], personalExpenses = [], rej
         weight = 0.5;
       }
 
-      // B. Staleness credit factor for pending settlements:
+      // B. Staleness credit factor for assessed repayment outcomes:
       // - Confirmed: 100% credit
-      // - Pending < 3 days: 100% credit (grace period, neutral)
+      // - Pending < 3 days: excluded until receiver confirmation or grace-period expiry
       // - Pending 3-14 days: scales linearly from 100% down to 0% credit
-      // - Pending > 14 days: 0% credit (full penalty)
+      // - Pending > 14 days / expired: 0% credit (full penalty)
       let credit;
       const isConfirmed = !s.status || s.status === "confirmed";
       if (isConfirmed) {
         credit = 1.0;
+      } else if (s.status === "expired") {
+        credit = 0.0;
+      } else if (s.status === "pending" && ageDays < 3) {
+        // Defensive guard: fresh pending rows are filtered before this loop.
+        return;
+      } else if (ageDays <= 14) {
+        credit = Math.max(0, 1.0 - (ageDays - 3) / 11);
       } else {
-        if (ageDays < 3) {
-          credit = 1.0;
-        } else if (ageDays <= 14) {
-          credit = 1.0 - (ageDays - 3) / 11;
-        } else {
-          credit = 0.0;
-        }
+        credit = 0.0;
       }
 
       weightedTotalSum += weight;
       weightedConfirmedSum += weight * credit;
     });
 
-    followThrough = weightedTotalSum > 0 ? (weightedConfirmedSum / weightedTotalSum) * 100 : 100;
+    // No matured/confirmed repayment outcomes means no follow-through evidence.
+    followThrough = weightedTotalSum > 0 ? (weightedConfirmedSum / weightedTotalSum) * 100 : 0;
 
     // 3. Settlement Initiative: average time between a group's prior expense and the settlement request
     // Recency weighted similarly to followThrough.
@@ -292,7 +305,7 @@ export function computeMentorReport(settlements = [], personalExpenses = [], rej
   };
 
   const activeMonthsCount = Object.keys(monthlyTotals).length;
-  const repaymentQualifies = eligibleSettlements.length >= DIMENSION_CONFIG.repaymentReliability.minSettlements;
+  const repaymentQualifies = assessedSettlements.length >= DIMENSION_CONFIG.repaymentReliability.minSettlements;
   const contributionQualifies = personalExpenses.length >= DIMENSION_CONFIG.contribution.minInvolvedExpenses;
   const consistencyQualifies = activeMonthsCount >= DIMENSION_CONFIG.consistency.minActiveMonths;
 
