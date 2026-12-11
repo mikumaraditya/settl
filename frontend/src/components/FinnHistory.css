@@ -1,0 +1,179 @@
+.finn-layout { position: relative; --finn-toolbar-size: 3.75rem; }
+
+.finn-chat-toolbar {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: .35rem;
+  height: var(--finn-toolbar-size);
+  padding: .45rem .65rem;
+  border-bottom: 1px solid var(--app-border);
+}
+
+.finn-history-toggle, .finn-new-chat, .finn-privacy-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .3rem;
+  white-space: nowrap;
+  padding-inline: .5rem;
+}
+
+.finn-chat-toolbar .finn-history-toggle[aria-expanded="true"] {
+  background: var(--app-accent-soft);
+  color: var(--secondary);
+}
+
+.finn-chat-toolbar .finn-privacy-button { margin-left: auto; min-width: 2.65rem; }
+.finn-chat-toolbar .finn-new-chat { background: var(--app-accent-soft); color: var(--secondary); }
+.finn-chat-toolbar .material-symbols-outlined, .finn-new-chat .material-symbols-outlined { font-size: 1.12rem; }
+
+.finn-history-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+  color: var(--on-surface);
+}
+.finn-history-heading { flex: none; padding: .6rem .7rem .35rem; }
+.finn-history-heading > div { display: flex; align-items: center; justify-content: space-between; gap: .35rem; }
+.finn-history-heading h3 { font-size: .91rem; font-weight: 800; margin: 0; }
+.finn-history-heading .finn-new-chat {
+  width: 100%;
+  margin-bottom: .85rem;
+  border-color: transparent;
+  background: var(--secondary);
+  color: var(--surface);
+}
+
+.finn-layout[data-sidebar="open"] {
+  display: grid;
+  grid-template-columns: 16.25rem minmax(0, 1fr);
+  grid-template-rows: var(--finn-toolbar-size) minmax(0, 1fr);
+}
+.finn-layout[data-sidebar="open"] > :is(.finn-chat, .finn-panel-loading) { grid-column: 2; grid-row: 2; }
+.finn-history-sidebar {
+  grid-column: 1;
+  grid-row: 1 / -1;
+  border-right: 1px solid var(--app-border);
+  background: color-mix(in srgb, var(--surface-container-low) 60%, var(--surface));
+}
+.finn-history-sidebar .finn-history-heading { padding: .85rem .75rem .45rem; }
+
+.finn-history-popover, .finn-history-drawer {
+  position: absolute;
+  z-index: 2;
+  border: 1px solid var(--app-border);
+  box-shadow: 0 12px 28px rgb(9 30 25 / .15);
+  overflow: hidden;
+}
+.finn-history-popover {
+  inset: calc(var(--finn-toolbar-size) + .3rem) .65rem auto;
+  max-height: min(23rem, calc(100% - var(--finn-toolbar-size) - .95rem));
+  border-radius: .83rem;
+}
+.finn-history-drawer {
+  inset: var(--finn-toolbar-size) auto 0 0;
+  width: min(19rem, calc(100% - 1rem));
+  border-radius: 0 .8rem 0 0;
+}
+
+.finn-history-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 0 .5rem .65rem .65rem;
+}
+.finn-history-scroll:focus-visible { outline-offset: -2px; }
+
+.finn-history-group + .finn-history-group { margin-top: .65rem; }
+.finn-history-group h4 {
+  color: var(--on-surface-variant);
+  font-size: .71rem;
+  line-height: 1.4;
+  font-weight: 750;
+  padding: .3rem .4rem;
+}
+.finn-history-group ul { margin: 0; padding: 0; list-style: none; }
+.finn-history-item { border: 1px solid transparent; border-radius: .6rem; margin-bottom: .18rem; }
+.finn-history-item:hover { background: var(--surface-container-low); }
+.finn-history-item[data-current] {
+  background: var(--app-accent-soft);
+  border-color: color-mix(in srgb, var(--secondary) 20%, var(--app-border));
+}
+.finn-history-item[data-current] .finn-history-entry { color: var(--secondary); font-weight: 750; }
+.finn-history-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.finn-history-actions { display: contents; }
+
+.finn-history-entry, .finn-history-options button {
+  color: inherit;
+  cursor: pointer;
+  text-align: start;
+  font-size: .8rem;
+  border-radius: .45rem;
+  min-width: 0;
+}
+.finn-history-entry {
+  display: flex;
+  align-items: center;
+  justify-content: start;
+  padding: .36rem .42rem;
+  gap: .35rem;
+  min-height: 2.35rem;
+  width: 100%;
+}
+.finn-history-entry:disabled { cursor: default; }
+.finn-history-entry :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.finn-history-entry .material-symbols-outlined, .finn-history-options .material-symbols-outlined { flex: none; font-size: .96rem; }
+.finn-history-pane .finn-history-more {
+  padding: 0;
+  min-width: 2rem;
+  min-height: 2rem;
+  display: grid;
+  place-items: center;
+  border-color: transparent;
+  background: transparent;
+  color: var(--on-surface-variant);
+}
+.finn-history-pane .finn-history-more:hover { background: var(--app-accent-soft); }
+.finn-history-more .material-symbols-outlined { font-size: 1.13rem; }
+.finn-history-options {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: .15rem;
+  padding: .25rem;
+  border-top: 1px solid var(--app-border);
+}
+.finn-history-options button {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  min-height: 2.15rem;
+  padding: .35rem .55rem;
+}
+.finn-history-options button:hover { background: var(--surface); }
+.finn-history-options button.finn-danger { color: var(--error); }
+.finn-history-note, .finn-history-empty {
+  color: var(--on-surface-variant);
+  padding: .55rem .4rem;
+  font-size: .8rem;
+}
+.finn-history-empty { display: grid; justify-items: start; gap: .25rem; }
+.finn-history-empty > span { color: var(--secondary); font-size: 1.2rem; }
+.finn-history-empty p { color: var(--on-surface); font-weight: 750; }
+.finn-conversation-dialog p strong { overflow-wrap: anywhere; }
+
+@media (max-width: 390px) {
+  .finn-chat-toolbar .finn-button { font-size: .76rem; gap: .23rem; padding-inline: .37rem; }
+}
+
+@media (pointer: coarse) {
+  .finn-history-entry, .finn-history-pane .finn-history-more { min-height: 2.75rem; }
+  .finn-history-pane .finn-history-more { min-width: 2.75rem; }
+}

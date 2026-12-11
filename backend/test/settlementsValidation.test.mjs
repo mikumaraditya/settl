@@ -2,14 +2,12 @@ import mongoose from "mongoose";
 import dotenv from "dotenv";
 dotenv.config();
 
-import Expense from "../src/models/Expense.js";
 import simplifyDebts from "../src/utils/debtSimplify.js";
 
-import { getTestDbConfig } from "./testDbHelper.mjs";
+import { connectTestDatabase, disconnectTestDatabase } from "./testDbHelper.mjs";
 
 async function runTests() {
-  const { testUri, testDbName } = getTestDbConfig();
-  await mongoose.connect(testUri);
+  const testDbName = await connectTestDatabase();
   console.log("==================================================");
   console.log("SETTLEMENT VALIDATION TEST SUITE");
   console.log(`Target Database: ${testDbName}`);
@@ -102,10 +100,11 @@ async function runTests() {
   console.log("ALL 4 VALIDATION TESTS PASSED CLEANLY!");
   console.log("==================================================");
 
-  await mongoose.disconnect();
 }
 
-runTests().catch((err) => {
-  console.error("Test error:", err);
-  process.exit(1);
-});
+runTests()
+  .finally(disconnectTestDatabase)
+  .catch((err) => {
+    console.error("Test error:", err);
+    process.exitCode = 1;
+  });

@@ -23,12 +23,10 @@ function generateToken(user) {
   return jwt.sign({ id: user._id.toString(), email: user.email }, JWT_SECRET, { expiresIn: "1h" });
 }
 
-import { getTestDbConfig } from "./testDbHelper.mjs";
+import { connectTestDatabase, disconnectTestDatabase } from "./testDbHelper.mjs";
 
 async function runRouteTests() {
-  const { testUri, testDbName } = getTestDbConfig();
-
-  await mongoose.connect(testUri);
+  const testDbName = await connectTestDatabase();
   // Ensure schema indexes (including partial unique index) exist in test database
   await Settlement.syncIndexes();
 
@@ -295,10 +293,11 @@ async function runRouteTests() {
   console.log("ALL ROUTE TEST SCENARIOS PASSED CLEANLY!");
   console.log("==================================================");
 
-  await mongoose.disconnect();
 }
 
-runRouteTests().catch((err) => {
-  console.error("Route test failure:", err);
-  process.exit(1);
-});
+runRouteTests()
+  .finally(disconnectTestDatabase)
+  .catch((err) => {
+    console.error("Route test failure:", err);
+    process.exitCode = 1;
+  });

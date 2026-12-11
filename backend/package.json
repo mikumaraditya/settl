@@ -8,13 +8,14 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "lint": "eslint .",
-    "test": "node --test test/rateLimitStore.test.mjs test/expenseRoutes.test.mjs test/groupRoutes.test.mjs test/authRoutes.test.mjs test/mentorRoutes.test.mjs test/llmServiceTimeout.test.mjs test/mentorConversation.test.mjs test/mentorExpenseDetails.test.mjs test/financialReconciliation.test.mjs test/mentorGroupBalances.test.mjs test/settlementSchedules.test.mjs && node test/mentorToolsSlice1.test.mjs && node test/settlementsRoutes.test.mjs && node test/settlementsValidation.test.mjs && node test/docsInSync.test.mjs && node test/trustScore2.test.mjs && node --test test/messagesRoutes.test.mjs test/notificationsRoutes.test.mjs && node --test test/proxyConfiguration.test.mjs && node --test test/mvpCoreJourney.test.mjs",
-    "test:live": "node test/mentorPersonalization.test.mjs",
-    "check": "npm run lint && npm run test",
-    "migrate:mentor-conversations": "node scripts/migrateMentorConversations.js"
+    "test": "node --test test/rateLimitStore.test.mjs test/expenseRoutes.test.mjs test/groupRoutes.test.mjs test/authRoutes.test.mjs test/settlementSchedules.test.mjs && node test/settlementsRoutes.test.mjs && node test/settlementsValidation.test.mjs && node --test test/messagesRoutes.test.mjs test/notificationsRoutes.test.mjs && node --test test/proxyConfiguration.test.mjs && node --test test/mvpCoreJourney.test.mjs && npm run test:finn",
+    "test:finn": "node --test test/finnCalculators.test.mjs test/finnMentor.test.mjs test/finnRoutes.test.mjs",
+    "check": "npm run lint && npm run test"
   },
   "dependencies": {
+    "@google/genai": "^3.9.0",
     "@redis/client": "1.6.1",
+    "@socket.io/redis-adapter": "^8.3.0",
     "bcryptjs": "^2.4.3",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
@@ -22,8 +23,9 @@
     "express": "^4.19.2",
     "express-rate-limit": "^8.2.1",
     "google-auth-library": "^10.6.2",
+    "ioredis": "^5.11.1",
     "jsonwebtoken": "^9.0.2",
-    "mongoose": "^8.3.1",
+    "mongoose": "^9.13.4",
     "nodemailer": "^10.6.1",
     "rate-limit-redis": "5.0.0",
     "socket.io": "^4.7.5"

@@ -15,7 +15,21 @@ const userSchema = new mongoose.Schema(
     },
     password: {
       type: String,
-      required: true,
+      required() { return this.isEmailVerified; },
+    },
+    sessionVersion: {
+      type: Number,
+      default: 0,
+    },
+    googleSubject: { type: String, select: false },
+    provisionalGoogleSubject: { type: String, select: false },
+    passwordResetTokenHash: { type: String, select: false },
+    passwordResetExpiresAt: { type: Date, select: false },
+    passwordResetRequestedAt: { type: Date, select: false },
+    passwordResetLinks: {
+      type: [{ _id: false, hash: String, requestedAt: Date, expiresAt: Date }],
+      default: undefined,
+      select: false,
     },
     upiId: {
       type: String,
@@ -33,8 +47,13 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    emailVerificationRequestedAt: { type: Date, select: false },
   },
   { timestamps: true },
 );
+
+userSchema.index({ passwordResetTokenHash: 1 }, { sparse: true });
+userSchema.index({ "passwordResetLinks.hash": 1 }, { sparse: true });
+userSchema.index({ googleSubject: 1 }, { unique: true, sparse: true });
 
 export default mongoose.model("User", userSchema);

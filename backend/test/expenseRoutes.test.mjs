@@ -1,8 +1,9 @@
 import { describe, it, before, after } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
 dotenv.config();
@@ -14,7 +15,7 @@ import Expense from "../src/models/Expense.js";
 import Settlement from "../src/models/Settlement.js";
 import SettlementSchedule from "../src/models/SettlementSchedule.js";
 import ActivityLog from "../src/models/ActivityLog.js";
-import { getTestDbConfig } from "./testDbHelper.mjs";
+import { connectTestDatabase, disconnectTestDatabase } from "./testDbHelper.mjs";
 
 const app = express();
 app.use(express.json());
@@ -62,8 +63,7 @@ describe("Expense creation and deletion lifecycle", () => {
   });
 
   before(async () => {
-    const { testUri } = getTestDbConfig();
-    await mongoose.connect(testUri);
+    await connectTestDatabase();
 
     const jwtSecret = process.env.JWT_SECRET || "expense-routes-test-secret";
     if (!process.env.JWT_SECRET) process.env.JWT_SECRET = jwtSecret;
@@ -127,7 +127,7 @@ describe("Expense creation and deletion lifecycle", () => {
     }
     const userIds = [payer?._id, member?._id, outsider?._id, rateLimitedPayer?._id, independentPayer?._id, idempotencyPayer?._id].filter(Boolean);
     if (userIds.length) await User.deleteMany({ _id: { $in: userIds } });
-    await mongoose.disconnect();
+    await disconnectTestDatabase();
   });
 
   it("returns recent expenses across months with stable record pagination", async () => {
@@ -196,48 +196,18 @@ describe("Expense creation and deletion lifecycle", () => {
     assert.equal(outsiderResponse.status, 403);
   });
 
-  it("allows a member to acknowledge their own split exactly once and rejects invalid acknowledgements", async () => {
-    const group = await makeGroup();
-    const expense = await makeExpense(group);
-
-    const firstAck = await request(app)
-      .patch(`/api/expenses/${expense._id}/splits/${member._id}/acknowledge`)
-      .set("Authorization", `Bearer ${memberToken}`);
-    assert.equal(firstAck.status, 200);
-    assert.equal(firstAck.body.splits.find(split => split.user._id === member._id.toString()).acknowledged, true);
-    assert.ok(firstAck.body.splits.find(split => split.user._id === member._id.toString()).acknowledgedAt);
-
-    const repeatAck = await request(app)
-      .patch(`/api/expenses/${expense._id}/splits/${member._id}/acknowledge`)
-      .set("Authorization", `Bearer ${memberToken}`);
-    assert.equal(repeatAck.status, 200);
-    assert.equal(await Expense.findById(expense._id).then(doc => doc.splits.find(split => split.user.toString() === member._id.toString()).acknowledged), true);
-
-    const payerAck = await request(app)
-      .patch(`/api/expenses/${expense._id}/splits/${payer._id}/acknowledge`)
-      .set("Authorization", `Bearer ${payerToken}`);
-    assert.equal(payerAck.status, 400);
-
-    const impersonation = await request(app)
-      .patch(`/api/expenses/${expense._id}/splits/${payer._id}/acknowledge`)
-      .set("Authorization", `Bearer ${memberToken}`);
-    assert.equal(impersonation.status, 403);
-
-    const outsiderAck = await request(app)
-      .patch(`/api/expenses/${expense._id}/splits/${member._id}/acknowledge`)
-      .set("Authorization", `Bearer ${outsiderToken}`);
-    assert.equal(outsiderAck.status, 403);
-  });
-
   it("rejects missing or blank expense descriptions with a validation response", async () => {
     const group = await makeGroup();
-    for (const description of [undefined, "   "]) {
+    await Group.updateOne({ _id: group._id }, { $set: {
+      membershipMutation: true, membershipMutationExpiresAt: new Date(Date.now() + 60_000),
+    } });
+    for (const description of [undefined, "", "   "]) {
       const response = await request(app)
         .post("/api/expenses")
         .set("Authorization", `Bearer ${payerToken}`)
         .send({ groupId: group._id.toString(), amount: 100, description });
       assert.equal(response.status, 400);
-      assert.match(response.body.message, /description/i);
+      assert.equal(response.body.message, "Expense description is required");
     }
     assert.equal(await Expense.countDocuments({ group: group._id }), 0);
   });
@@ -286,7 +256,38 @@ describe("Expense creation and deletion lifecycle", () => {
     assert.equal(storedGroup.activeMutations, 0);
   });
 
-  it("replays a matching expense idempotency key and rejects changed payloads", async () => {
+  it("distributes leftover paise evenly and still replays expenses saved with legacy rounding", async () => {
+    const members = [independentPayer, member, idempotencyPayer];
+    const group = await makeGroup({ members: members.map((user, index) => ({
+      user: user._id, role: index ? "member" : "admin",
+    })) });
+    const payload = {
+      groupId: group.id, description: "Split with two extra paise", amount: 100.01,
+      splitType: "equal", members: members.map(user => user.id),
+    };
+    const submit = key => request(app).post("/api/expenses")
+      .set("Authorization", `Bearer ${independentPayerToken}`).set("Idempotency-Key", key).send(payload);
+    const created = await submit("expense-even-paise").expect(201);
+    assert.deepEqual(created.body.splits.map(split => Math.round(split.amount * 100)), [3334, 3334, 3333]);
+
+    const legacySplits = members.map((user, index) => ({ user: user.id, amountPaise: index ? 3333 : 3335 }));
+    const legacyHash = createHash("sha256").update(JSON.stringify({
+      groupId: group.id, createdBy: independentPayer.id, description: payload.description,
+      amountPaise: 10001, paidBy: independentPayer.id, splitType: "equal", category: "other",
+      splits: legacySplits.slice().sort((a, b) => a.user.localeCompare(b.user)),
+    })).digest("hex");
+    const legacy = await makeExpense(group, {
+      description: payload.description, amount: payload.amount, createdBy: independentPayer.id, paidBy: independentPayer.id,
+      idempotencyKey: "expense-legacy-paise", idempotencyHash: legacyHash,
+      splits: legacySplits.map(({ user, amountPaise }) => ({ user, amount: amountPaise / 100 })),
+    });
+    const replay = await submit("expense-legacy-paise").expect(200);
+    assert.equal(replay.body._id, legacy.id);
+    assert.deepEqual(replay.body.splits.map(split => Math.round(split.amount * 100)), [3335, 3333, 3333]);
+    assert.equal(await Expense.countDocuments({ group: group.id }), 2);
+  });
+
+  it("releases the group after either successful expense replay and rejects changed payloads", async (t) => {
     const group = await makeGroup();
     await Group.updateOne(
       { _id: group._id },
@@ -308,22 +309,46 @@ describe("Expense creation and deletion lifecycle", () => {
       .send(payload);
     assert.equal(first.status, 201);
 
-    const replay = await request(app)
+    const updateGroup = Group.updateOne;
+    let delayUnlock = false;
+    t.mock.method(Group, "updateOne", async function (filter, update, ...options) {
+      if (delayUnlock && String(filter._id) === group.id && update.$set?.financialMutationId === null) {
+        await delay(100);
+      }
+      return updateGroup.call(this, filter, update, ...options);
+    });
+    const retry = () => request(app)
       .post("/api/expenses")
       .set("Authorization", `Bearer ${idempotencyPayerToken}`)
       .set("Idempotency-Key", idempotencyKey)
       .send(payload);
+    delayUnlock = true;
+    const replay = await retry();
+    delayUnlock = false;
     assert.equal(replay.status, 200);
     assert.equal(replay.body._id, first.body._id);
-    assert.equal(await Expense.countDocuments({ group: group._id }), 1);
 
-    const changedPayload = await request(app)
-      .post("/api/expenses")
+    const edited = await request(app)
+      .put(`/api/expenses/${first.body._id}`)
       .set("Authorization", `Bearer ${idempotencyPayerToken}`)
-      .set("Idempotency-Key", idempotencyKey)
-      .send({ ...payload, amount: 260 });
-    assert.equal(changedPayload.status, 409);
-    assert.equal(changedPayload.body.code, "IDEMPOTENCY_KEY_REUSED");
+      .send({ ...payload, description: "Corrected lunch description" });
+    assert.equal(edited.status, 200, JSON.stringify(edited.body));
+
+    // Miss the first lookup once so the real unique index triggers the recovery path.
+    const findExpense = Expense.findOne;
+    let missedLookup = false;
+    t.mock.method(Expense, "findOne", function (filter, ...args) {
+      if (!missedLookup && filter.idempotencyKey === idempotencyKey) {
+        missedLookup = true;
+        return findExpense.call(this, { _id: null }, ...args);
+      }
+      return findExpense.call(this, filter, ...args);
+    });
+    delayUnlock = true;
+    const racedReplay = await retry();
+    delayUnlock = false;
+    assert.equal(racedReplay.status, 200, JSON.stringify(racedReplay.body));
+    assert.equal(racedReplay.body._id, first.body._id);
     assert.equal(await Expense.countDocuments({ group: group._id }), 1);
 
     // A new key represents a new intentional expense, even with identical details.
@@ -348,6 +373,15 @@ describe("Expense creation and deletion lifecycle", () => {
     assert.equal(memberCreated.status, 201);
     assert.equal(await Expense.countDocuments({ group: group._id }), 3);
     assert.equal((await Group.findById(group._id)).activeMutations, 0);
+
+    const changedPayload = await request(app)
+      .post("/api/expenses")
+      .set("Authorization", `Bearer ${idempotencyPayerToken}`)
+      .set("Idempotency-Key", idempotencyKey)
+      .send({ ...payload, amount: 260 });
+    assert.equal(changedPayload.status, 409);
+    assert.equal(changedPayload.body.code, "IDEMPOTENCY_KEY_REUSED");
+    assert.equal(await Expense.countDocuments({ group: group._id }), 3);
   });
 
   it("rejects malformed expense idempotency keys", async () => {
@@ -427,6 +461,20 @@ describe("Expense creation and deletion lifecycle", () => {
       assert.equal(response.status, 400);
     }
     assert.equal(await Expense.countDocuments({ group: group._id }), 0);
+  });
+
+  it("rejects percentage inputs that cannot allocate exactly the recorded total", async () => {
+    const group = await makeGroup();
+    const send = percentage => request(app).post("/api/expenses")
+      .set("Authorization", `Bearer ${memberToken}`).send({
+        groupId: group.id, description: "Large shared expense", amount: 10000000,
+        splitType: "percentage", splits: [payer, member].map(user => ({ user: user.id, percentage })),
+      });
+    for (const percentage of [50.0000004, 49.9999996]) {
+      const response = await send(percentage).expect(400);
+      assert.match(response.body.message, /allocate the full expense/);
+    }
+    assert.equal(await Expense.countDocuments({ group: group.id }), 0);
   });
 
   it("does not create an expense while membership is being updated", async () => {

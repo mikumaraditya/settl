@@ -1,5 +1,12 @@
 import mongoose from 'mongoose'
 
+export const pendingActivitySchema = new mongoose.Schema({
+  actor: mongoose.Schema.Types.ObjectId,
+  type: String,
+  meta: mongoose.Schema.Types.Mixed,
+  createdAt: Date,
+})
+
 const activityLogSchema = new mongoose.Schema(
   {
     group: {
@@ -33,6 +40,7 @@ const activityLogSchema = new mongoose.Schema(
         'member_added',
         'member_removed',
         'member_left',
+        'ownership_transferred',
         'group_created',
       ],
     },

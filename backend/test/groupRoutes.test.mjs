@@ -2,39 +2,38 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
 import request from "supertest";
-import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
 dotenv.config();
 
 import groupsRouter, { acquireMembershipMutation, releaseMembershipMutation } from "../src/routes/groups.js";
 import settlementsRouter from "../src/routes/settlements.js";
-import insightsRouter from "../src/routes/insights.js";
+import messagesRouter from "../src/routes/messages.js";
 import User from "../src/models/User.js";
 import Group from "../src/models/Group.js";
 import Expense from "../src/models/Expense.js";
 import Settlement from "../src/models/Settlement.js";
+import PreparedUpiTransfer, { removeLegacyPreparedTransferTtl } from "../src/models/PreparedUpiTransfer.js";
 import SettlementSchedule from "../src/models/SettlementSchedule.js";
 import ActivityLog from "../src/models/ActivityLog.js";
 import Message from "../src/models/Message.js";
-import { getTestDbConfig } from "./testDbHelper.mjs";
+import Notification from "../src/models/Notification.js";
+import { connectTestDatabase, disconnectTestDatabase } from "./testDbHelper.mjs";
 
 const app = express();
 app.use(express.json());
 app.use("/api/groups", groupsRouter);
 app.use("/api/settlements", settlementsRouter);
-app.use("/api/insights", insightsRouter);
+app.use("/api/messages", messagesRouter);
 
 describe("Group lifecycle routes", () => {
   let creator;
   let member;
   let invitee;
   let rateLimitedCreator;
-  let cacheUser;
   let creatorToken;
   let rateLimitedCreatorToken;
   let memberToken;
-  let cacheUserToken;
   const groupIds = [];
 
   const makeGroup = async () => {
@@ -51,8 +50,7 @@ describe("Group lifecycle routes", () => {
   };
 
   before(async () => {
-    const { testUri } = getTestDbConfig();
-    await mongoose.connect(testUri);
+    await connectTestDatabase();
 
     const jwtSecret = process.env.JWT_SECRET || "group-routes-test-secret";
     if (!process.env.JWT_SECRET) process.env.JWT_SECRET = jwtSecret;
@@ -83,17 +81,10 @@ describe("Group lifecycle routes", () => {
       password: "test-password-hash",
       isEmailVerified: true,
     });
-    cacheUser = await User.create({
-      name: "Group Cache User",
-      email: `group-cache-${suffix}@example.com`,
-      password: "test-password-hash",
-      isEmailVerified: true,
-    });
 
     creatorToken = jwt.sign({ id: creator._id.toString() }, jwtSecret, { expiresIn: "1h" });
     rateLimitedCreatorToken = jwt.sign({ id: rateLimitedCreator._id.toString() }, jwtSecret, { expiresIn: "1h" });
     memberToken = jwt.sign({ id: member._id.toString() }, jwtSecret, { expiresIn: "1h" });
-    cacheUserToken = jwt.sign({ id: cacheUser._id.toString() }, jwtSecret, { expiresIn: "1h" });
   });
 
   after(async () => {
@@ -102,15 +93,16 @@ describe("Group lifecycle routes", () => {
       await Promise.all([
         Expense.deleteMany(groupFilter),
         Settlement.deleteMany(groupFilter),
+        PreparedUpiTransfer.deleteMany(groupFilter),
         SettlementSchedule.deleteMany(groupFilter),
         ActivityLog.deleteMany(groupFilter),
         Message.deleteMany(groupFilter),
         Group.deleteMany({ _id: { $in: groupIds } }),
       ]);
     }
-    const userIds = [creator?._id, member?._id, invitee?._id, rateLimitedCreator?._id, cacheUser?._id].filter(Boolean);
+    const userIds = [creator?._id, member?._id, invitee?._id, rateLimitedCreator?._id].filter(Boolean);
     if (userIds.length) await User.deleteMany({ _id: { $in: userIds } });
-    await mongoose.disconnect();
+    await disconnectTestDatabase();
   });
 
   it("rejects blank group names and overlong descriptions without creating a group", async () => {
@@ -230,71 +222,6 @@ describe("Group lifecycle routes", () => {
     assert.equal(await Group.countDocuments({ createdBy: creator._id, name: "Invalid request key" }), 0);
   });
 
-  it("invalidates cached insights after group creation, member changes, and group deletion", async () => {
-    const initial = await request(app)
-      .get(`/api/insights/trust-score/${cacheUser._id}`)
-      .set("Authorization", `Bearer ${cacheUserToken}`);
-    assert.equal(initial.status, 200);
-    assert.equal(initial.body.status, "not_enough_data");
-
-    const ownedGroupResponse = await request(app)
-      .post("/api/groups")
-      .set("Authorization", `Bearer ${cacheUserToken}`)
-      .send({ name: "Cache user's own group" });
-    assert.equal(ownedGroupResponse.status, 201);
-    groupIds.push(ownedGroupResponse.body._id);
-
-    const afterCreate = await request(app)
-      .get(`/api/insights/trust-score/${cacheUser._id}`)
-      .set("Authorization", `Bearer ${cacheUserToken}`);
-    assert.equal(afterCreate.status, 200);
-    assert.equal(afterCreate.body.status, "new");
-    assert.equal(afterCreate.body.activity.groups, 1);
-
-    const sharedGroup = await makeGroup();
-    const added = await request(app)
-      .post(`/api/groups/${sharedGroup._id}/members`)
-      .set("Authorization", `Bearer ${creatorToken}`)
-      .send({ email: cacheUser.email });
-    assert.equal(added.status, 201);
-
-    const afterAdd = await request(app)
-      .get(`/api/insights/trust-score/${cacheUser._id}`)
-      .set("Authorization", `Bearer ${cacheUserToken}`);
-    assert.equal(afterAdd.body.activity.groups, 2);
-
-    const removed = await request(app)
-      .delete(`/api/groups/${sharedGroup._id}/members/${cacheUser._id}`)
-      .set("Authorization", `Bearer ${creatorToken}`);
-    assert.equal(removed.status, 200);
-
-    const afterRemove = await request(app)
-      .get(`/api/insights/trust-score/${cacheUser._id}`)
-      .set("Authorization", `Bearer ${cacheUserToken}`);
-    assert.equal(afterRemove.body.activity.groups, 1);
-
-    const reAdded = await request(app)
-      .post(`/api/groups/${sharedGroup._id}/members`)
-      .set("Authorization", `Bearer ${creatorToken}`)
-      .send({ email: cacheUser.email });
-    assert.equal(reAdded.status, 201);
-
-    const beforeDelete = await request(app)
-      .get(`/api/insights/trust-score/${cacheUser._id}`)
-      .set("Authorization", `Bearer ${cacheUserToken}`);
-    assert.equal(beforeDelete.body.activity.groups, 2);
-
-    const deleted = await request(app)
-      .delete(`/api/groups/${sharedGroup._id}`)
-      .set("Authorization", `Bearer ${creatorToken}`);
-    assert.equal(deleted.status, 200);
-
-    const afterDelete = await request(app)
-      .get(`/api/insights/trust-score/${cacheUser._id}`)
-      .set("Authorization", `Bearer ${cacheUserToken}`);
-    assert.equal(afterDelete.body.activity.groups, 1);
-  });
-
   it("validates invitation emails and returns a useful not-found response", async () => {
     const group = await makeGroup();
 
@@ -344,20 +271,28 @@ describe("Group lifecycle routes", () => {
     assert.equal((await Group.findById(group._id)).members.length, 2);
   });
 
-  it("serializes concurrent invitations so the same user is added only once", async () => {
+  it("adds a member once when two different admins invite them concurrently", async () => {
     const group = await makeGroup();
-    const sendInvite = () => request(app)
+    await Group.updateOne({ _id: group._id, "members.user": member._id }, {
+      $set: { "members.$.role": "admin" },
+    });
+    const sendInvite = token => request(app)
       .post(`/api/groups/${group._id}/members`)
-      .set("Authorization", `Bearer ${creatorToken}`)
+      .set("Authorization", `Bearer ${token}`)
       .send({ email: invitee.email });
 
-    const responses = await Promise.all([sendInvite(), sendInvite()]);
-    assert.equal(responses.filter(response => response.status === 201).length, 1);
-    assert.ok(responses.every(response => [201, 409].includes(response.status)));
+    const responses = await Promise.all([sendInvite(creatorToken), sendInvite(memberToken)]);
+    assert.deepEqual(responses.map(response => response.status).sort(), [201, 409]);
 
+    // Also exercise the duplicate path after the winning request released its lease.
+    const duplicate = await sendInvite(memberToken);
+    assert.equal(duplicate.status, 409);
+    assert.match(duplicate.body.message, /already a member/);
     const updated = await Group.findById(group._id);
     assert.equal(updated.members.filter(item => item.user.toString() === invitee._id.toString()).length, 1);
     assert.equal(updated.membershipMutation, false);
+    assert.equal(updated.membershipMutationId, null);
+    assert.equal(updated.membershipMutationExpiresAt, null);
   });
 
   it("membership lease owner tokens prevent an expired request from releasing a replacement lease", async () => {
@@ -477,7 +412,8 @@ describe("Group lifecycle routes", () => {
 
     assert.equal(response.status, 200, JSON.stringify(response.body));
     const updated = await Group.findById(group._id).lean();
-    assert.equal(updated.createdBy.toString(), member._id.toString());
+    assert.equal(updated.owner.toString(), member.id);
+    assert.equal(updated.createdBy.toString(), creator.id);
     assert.equal(updated.members.length, 1);
     assert.equal(updated.members[0].user.toString(), member._id.toString());
     assert.equal(updated.members[0].role, "admin");
@@ -502,7 +438,8 @@ describe("Group lifecycle routes", () => {
 
     assert.equal(response.status, 200, JSON.stringify(response.body));
     const updated = await Group.findById(group._id).lean();
-    assert.equal(updated.createdBy.toString(), member._id.toString());
+    assert.equal(updated.owner.toString(), member.id);
+    assert.equal(updated.createdBy.toString(), creator.id);
     assert.equal(updated.members.length, 1);
     assert.equal(updated.members[0].user.toString(), member._id.toString());
   });
@@ -524,6 +461,42 @@ describe("Group lifecycle routes", () => {
     const retained = await Group.findById(group._id).lean();
     assert.equal(retained.createdBy.toString(), creator._id.toString());
     assert.equal(retained.members.length, 1);
+  });
+
+  it("lets the only admin transfer ownership to a verified member and then leave", async () => {
+    const creation = await request(app).post("/api/groups")
+      .set("Authorization", `Bearer ${creatorToken}`).set("Idempotency-Key", "group-handoff-test")
+      .send({ name: "Group handoff" }).expect(201);
+    const groupId = creation.body._id;
+    groupIds.push(groupId);
+    await Group.updateOne({ _id: groupId }, { $push: { members: { user: member.id, role: "member" } } });
+    const transfer = (token, memberId) => request(app).patch(`/api/groups/${groupId}/ownership`)
+      .set("Authorization", `Bearer ${token}`).send({ memberId });
+
+    await transfer(memberToken, creator.id).expect(403);
+    await transfer(creatorToken, invitee.id).expect(400);
+    await transfer(creatorToken, creator.id).expect(400);
+    try {
+      await User.updateOne({ _id: member.id }, { $set: { isEmailVerified: false } });
+      await transfer(creatorToken, member.id).expect(409);
+    } finally {
+      await User.updateOne({ _id: member.id }, { $set: { isEmailVerified: true } });
+    }
+    const updated = await transfer(creatorToken, member.id).expect(200);
+    assert.equal(updated.body.owner, member.id);
+    assert.equal(updated.body.createdBy, creator.id);
+    assert.deepEqual(updated.body.members.map(({ user, role }) => [user._id, role]), [[creator.id, "member"], [member.id, "admin"]]);
+    assert.equal(await ActivityLog.countDocuments({ group: groupId, type: "ownership_transferred" }), 1);
+
+    const replay = await request(app).post("/api/groups")
+      .set("Authorization", `Bearer ${creatorToken}`).set("Idempotency-Key", "group-handoff-test")
+      .send({ name: "Group handoff" }).expect(200);
+    assert.equal(replay.body._id, groupId);
+    const deleteAs = token => request(app).delete(`/api/groups/${groupId}`).set("Authorization", `Bearer ${token}`);
+    await deleteAs(creatorToken).expect(403);
+    await request(app).delete(`/api/groups/${groupId}/members/${creator.id}`)
+      .set("Authorization", `Bearer ${creatorToken}`).expect(200);
+    await deleteAs(memberToken).expect(200);
   });
 
   it("does not allow a non-admin to remove another member", async () => {
@@ -716,7 +689,7 @@ describe("Group lifecycle routes", () => {
     assert.equal(await Group.exists({ _id: group._id }), null);
   });
 
-  it("does not create settlements or payment schedules during a membership update", async () => {
+  it("does not create settlements during a membership update", async () => {
     const group = await makeGroup();
     await Group.updateOne(
       { _id: group._id },
@@ -737,19 +710,7 @@ describe("Group lifecycle routes", () => {
         amount: 10,
       });
 
-    const scheduleResponse = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${memberToken}`)
-      .send({
-        groupId: group._id.toString(),
-        toUserId: creator._id.toString(),
-        amount: 10,
-        dueDate: "2026-12-20",
-        timeZone: "UTC",
-      });
-
     assert.equal(settlementResponse.status, 409);
-    assert.equal(scheduleResponse.status, 409);
     assert.equal(await Settlement.countDocuments({ group: group._id }), 0);
     assert.equal(await SettlementSchedule.countDocuments({ group: group._id }), 0);
   });
@@ -770,6 +731,113 @@ describe("Group lifecycle routes", () => {
 
     assert.equal(response.status, 409);
     assert.ok(await Group.exists({ _id: group._id }));
+  });
+
+  it("protects both participants and the group until even an expired UPI draft is resolved", async () => {
+    const group = await makeGroup();
+    await Group.updateOne({ _id: group.id }, { $push: { members: { user: invitee.id, role: "admin" } } });
+    const draft = await PreparedUpiTransfer.create({
+      group: group.id, payer: member.id, recipient: creator.id, recipientName: creator.name,
+      amount: 100, upiId: "creator@oksbi", intentKey: "upi:unresolved-fixture",
+      upiIntent: "saved-fixture", expiresAt: new Date(Date.now() - 60_000),
+    });
+    const auth = token => ({ Authorization: `Bearer ${token}` });
+    const remove = (id, token) => request(app).delete(`/api/groups/${group.id}/members/${id}`).set(auth(token));
+    const deleteGroup = () => request(app).delete(`/api/groups/${group.id}`).set(auth(creatorToken));
+    for (const action of [
+      () => deleteGroup(),
+      () => remove(member.id, memberToken),
+      () => remove(creator.id, creatorToken),
+      () => remove(member.id, creatorToken),
+    ]) {
+      const blocked = await action().expect(409);
+      assert.equal(blocked.body.code, "PREPARED_UPI_UNRESOLVED");
+    }
+    assert.equal((await Group.findById(group.id)).isDeleting, false);
+    assert.ok(await PreparedUpiTransfer.exists({ _id: draft.id }));
+
+    await request(app).delete(`/api/settlements/prepare-upi/${group.id}`).set(auth(memberToken))
+      .send({ upiIntent: draft.upiIntent }).expect(204);
+    await remove(member.id, memberToken).expect(200);
+    await deleteGroup().expect(200);
+  });
+
+  it("removes the old TTL index without removing the unique draft index or saved transfers", async () => {
+    const group = await makeGroup();
+    const draft = await PreparedUpiTransfer.create({
+      group: group.id, payer: member.id, recipient: creator.id, recipientName: creator.name,
+      amount: 25, upiId: "creator@oksbi", intentKey: "upi:migration-fixture", upiIntent: "migration-fixture",
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await PreparedUpiTransfer.createIndexes();
+    await PreparedUpiTransfer.collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+    await removeLegacyPreparedTransferTtl();
+    await removeLegacyPreparedTransferTtl();
+    const indexes = await PreparedUpiTransfer.collection.listIndexes().toArray();
+    assert.ok(indexes.some(index => index.unique && index.key.group === 1 && index.key.payer === 1));
+    assert.ok(!indexes.some(index => index.key.expiresAt === 1 && index.expireAfterSeconds !== undefined));
+    assert.ok(await PreparedUpiTransfer.exists({ _id: draft.id }));
+  });
+
+  it("does not let a stale draft block lifecycle actions after its payment was recorded and cancelled", async () => {
+    const group = await makeGroup();
+    const intentKey = "upi:recorded-fixture";
+    await PreparedUpiTransfer.create({
+      group: group.id, payer: member.id, recipient: creator.id, recipientName: creator.name,
+      amount: 25, upiId: "creator@oksbi", intentKey, upiIntent: "recorded-fixture",
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await Settlement.create({
+      group: group.id, from: member.id, to: creator.id,
+      amount: 25, status: "cancelled", idempotencyKey: intentKey,
+    });
+    await request(app).delete(`/api/groups/${group.id}/members/${member.id}`)
+      .set("Authorization", `Bearer ${memberToken}`).expect(200);
+    await request(app).delete(`/api/groups/${group.id}`)
+      .set("Authorization", `Bearer ${creatorToken}`).expect(200);
+  });
+
+  it("blocks leaving, removal and deletion until an expired transfer is reviewed", async () => {
+    const group = await makeGroup();
+    const previous = await Settlement.create({
+      group: group.id, from: member.id, to: creator.id, amount: 10, status: "expired",
+      createdAt: new Date(Date.now() - 9 * 86400000),
+    });
+    const payment = await Settlement.create({
+      group: group.id, from: member.id, to: creator.id, amount: 10, status: "pending",
+      createdAt: new Date(Date.now() - 8 * 86400000),
+    });
+    const removeMember = token => request(app).delete(`/api/groups/${group.id}/members/${member.id}`)
+      .set("Authorization", `Bearer ${token}`);
+    const deleteGroup = () => request(app).delete(`/api/groups/${group.id}`)
+      .set("Authorization", `Bearer ${creatorToken}`);
+    // The group balance is zero. Even before another endpoint marks expiry,
+    // the transfer must be reviewed before anyone can remove its participants.
+    const first = await removeMember(memberToken);
+    assert.equal(first.status, 409);
+    assert.match(first.body.message, /expired transfer/);
+    const blockedDeletion = await deleteGroup();
+    assert.equal(blockedDeletion.status, 409);
+    assert.match(blockedDeletion.body.message, /expired transfers/);
+    assert.equal((await Group.findById(group.id)).isDeleting, false);
+    assert.equal(await Settlement.countDocuments({ group: group.id }), 2);
+
+    await request(app).get(`/api/settlements/simplify/${group.id}`)
+      .set("Authorization", `Bearer ${creatorToken}`).expect(200);
+    assert.equal((await Settlement.findById(payment.id)).status, "expired");
+    const removal = await removeMember(creatorToken);
+    assert.equal(removal.status, 409);
+    assert.match(removal.body.message, /expired transfer/);
+    assert.equal((await deleteGroup()).status, 409);
+
+    await request(app).post("/api/settlements/reject")
+      .set("Authorization", `Bearer ${creatorToken}`)
+      .send({ groupId: group.id, settlementId: payment.id, reviewExpired: true })
+      .expect(200);
+    assert.equal((await Settlement.findById(previous.id)).status, "expired");
+    await removeMember(memberToken).expect(200);
+    await deleteGroup().expect(200);
+    assert.equal(await Group.exists({ _id: group.id }), null);
   });
 
   it("does not delete a group while an active settlement schedule exists", async () => {
@@ -856,6 +924,56 @@ describe("Group lifecycle routes", () => {
     assert.equal(retained.deletionCleanupStarted, true);
   });
 
+  it("waits for an in-flight chat write then blocks chat and statements throughout cleanup", async t => {
+    const group = await makeGroup();
+    const creatorAuth = { Authorization: `Bearer ${creatorToken}` };
+    const api = () => request(app);
+    const send = content => api().post("/api/messages").set(creatorAuth).send({ groupId: group.id, content });
+    const remove = () => api().delete(`/api/groups/${group.id}`).set(creatorAuth);
+    const originalCreate = Message.create.bind(Message);
+    const originalDeleteMany = Message.deleteMany.bind(Message);
+    const writeStarted = Promise.withResolvers();
+    const finishWrite = Promise.withResolvers();
+    const cleanupStarted = Promise.withResolvers();
+    const finishCleanup = Promise.withResolvers();
+    const create = t.mock.method(Message, "create", async (...args) => {
+      writeStarted.resolve();
+      await finishWrite.promise;
+      return originalCreate(...args);
+    });
+    const deleteMany = t.mock.method(Message, "deleteMany", async (...args) => {
+      cleanupStarted.resolve();
+      await finishCleanup.promise;
+      return originalDeleteMany(...args);
+    });
+
+    const inFlightWrite = send("Write started before deletion").then(response => response);
+    let inFlightCleanup;
+    try {
+      await writeStarted.promise;
+      await remove().expect(409);
+      finishWrite.resolve();
+      assert.equal((await inFlightWrite).status, 201);
+      create.mock.restore();
+
+      inFlightCleanup = remove().then(response => response);
+      await cleanupStarted.promise;
+      await send("Write after deletion started").expect(409);
+      await api().get(`/api/messages/group/${group.id}`).set(creatorAuth).expect(409);
+      await api().get(`/api/groups/${group.id}/statement`).set(creatorAuth).expect(409);
+      assert.equal(await Message.countDocuments({ group: group.id }), 1);
+      finishCleanup.resolve();
+      assert.equal((await inFlightCleanup).status, 200);
+      assert.equal(await Message.countDocuments({ group: group.id }), 0);
+      assert.equal(await Group.exists({ _id: group.id }), null);
+    } finally {
+      finishWrite.resolve();
+      finishCleanup.resolve();
+      await Promise.allSettled([inFlightWrite, inFlightCleanup]);
+      deleteMany.mock.restore();
+    }
+  });
+
   it("recovers an abandoned deletion cleanup lease and resumes idempotent cleanup", async () => {
     const group = await makeGroup();
     const expense = await Expense.create({
@@ -877,13 +995,33 @@ describe("Group lifecycle routes", () => {
       },
     );
 
-    const response = await request(app)
-      .delete(`/api/groups/${group._id}`)
-      .set("Authorization", `Bearer ${creatorToken}`);
+    // The owner may have changed since the group was created.
+    await Group.updateOne({ _id: group.id }, { $set: { owner: member.id } });
+    const authorization = token => ({ Authorization: `Bearer ${token}` });
+    const read = token => request(app).get(`/api/groups/${group.id}`).set(authorization(token));
+    const resume = token => request(app).delete(`/api/groups/${group.id}?resume=1`).set(authorization(token));
+    const list = token => request(app).get("/api/groups").set(authorization(token));
+    const recovery = await read(memberToken).expect(409);
+    assert.equal(recovery.body.code, "GROUP_DELETION_PENDING");
+    assert.equal(recovery.body.name, group.name);
+    assert.ok((await list(memberToken)).body.some(row => row._id === group.id && row.isDeleting));
+    assert.ok(!(await list(creatorToken)).body.some(row => row._id === group.id));
+    await read(creatorToken).expect(404);
+    await resume(creatorToken).expect(403);
+
+    const response = await resume(memberToken);
 
     assert.equal(response.status, 200, JSON.stringify(response.body));
     assert.equal(await Group.exists({ _id: group._id }), null);
     assert.equal(await Expense.exists({ _id: expense._id }), null);
+  });
+
+  it("a stale deletion recovery action cannot start a new deletion", async () => {
+    const group = await makeGroup();
+    const response = await request(app).delete(`/api/groups/${group.id}?resume=1`)
+      .set("Authorization", `Bearer ${creatorToken}`).expect(409);
+    assert.equal(response.body.code, "DELETION_NOT_PENDING");
+    assert.equal((await Group.findById(group.id)).isDeleting, false);
   });
 
   it("can delete a group after an abandoned expense mutation lease has expired", async () => {
@@ -929,7 +1067,7 @@ describe("Group lifecycle routes", () => {
     assert.equal(await Expense.exists({ _id: expense._id }), null);
   });
 
-  it("deletes a settled group and removes its completed settlement schedules", async () => {
+  it("deletes a settled group, clears its alerts, and removes its completed schedules", async () => {
     const group = await makeGroup();
     const schedule = await SettlementSchedule.create({
       group: group._id,
@@ -952,6 +1090,10 @@ describe("Group lifecycle routes", () => {
       sender: creator._id,
       content: "Group cleanup test",
     });
+    await Notification.create({
+      user: member._id, group: group._id, type: "payment",
+      title: "Recorded payment", body: "Review in Settle Up", dedupeKey: `deleted-group:${group.id}`,
+    });
 
     const response = await request(app)
       .delete(`/api/groups/${group._id}`)
@@ -962,6 +1104,8 @@ describe("Group lifecycle routes", () => {
     assert.equal(await SettlementSchedule.exists({ _id: schedule._id }), null);
     assert.equal(await ActivityLog.exists({ group: group._id }), null);
     assert.equal(await Message.exists({ group: group._id }), null);
+    assert.equal(await Notification.countDocuments({ group: group._id, deletedAt: null }), 0);
+    assert.equal(await Notification.countDocuments({ group: group._id, deletedAt: { $type: "date" } }), 1);
   });
 
   it("does not allow a non-creator member to delete the group", async () => {

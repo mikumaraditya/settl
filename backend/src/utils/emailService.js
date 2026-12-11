@@ -1,13 +1,6 @@
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import nodemailer from "nodemailer";
-
-const createTransporter = () =>
-  nodemailer.createTransport({
-    service: "gmail",
-    auth: {
-      user: process.env.GMAIL_USER,
-      pass: process.env.GMAIL_APP_PASSWORD,
-    },
-  });
 
 const escapeHtml = (value) =>
   String(value).replace(/[&<>'"]/g, (character) => ({
@@ -18,250 +11,160 @@ const escapeHtml = (value) =>
     '"': "&quot;",
   })[character]);
 
-export const sendVerificationEmail = async (
-  toEmail,
-  toName,
-  verificationUrl,
-) => {
-  const safeName = escapeHtml(toName);
-  const safeVerificationUrl = escapeHtml(verificationUrl);
-
-  console.log(`[EmailService] Verification URL for ${toEmail}: ${verificationUrl}`);
-
-  if (toEmail.endsWith("@example.com") || toEmail.endsWith("@test.com")) {
-    console.log(`[EmailService] Skipped sending email (mock/test domain): ${toEmail}`);
-    return;
+function buildAccountEmail(name, actionUrl, { path, subject, heading, description, action, expiry, ignore }) {
+  const greeting = `Hi ${name?.trim() || "there"},`;
+  const url = new URL(actionUrl);
+  const expectedOrigin = new URL(process.env.FRONTEND_URL || "http://localhost:5173").origin;
+  const localHttp = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.origin !== expectedOrigin || url.pathname !== path || url.username || url.password ||
+      (url.protocol !== "https:" && !localHttp)) {
+    throw new Error("Invalid Settl account email URL");
   }
+  const safeUrl = escapeHtml(url.href);
 
-  try {
-    const transporter = createTransporter();
-
-    const info = await transporter.sendMail({
-      from: `"Settl" <${process.env.GMAIL_USER}>`,
-      to: toEmail,
-      subject: "Verify your Settl account ✉️",
-    html: `
-<!DOCTYPE html>
+  const text = [greeting, description, `${action}: ${url.href}`, expiry, ignore].join("\n\n");
+  const html = `<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <meta http-equiv="X-UA-Compatible" content="IE=edge"/>
-  <title>Verify your Settl account</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${subject}</title>
 </head>
-<body style="margin:0;padding:0;background-color:#e8edf5;font-family:'Segoe UI',Arial,sans-serif;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
-
-  <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#e8edf5;padding:48px 16px;">
+<body style="margin:0;padding:0;background:#edf6f1;font-family:Arial,sans-serif;color:#172e29;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#edf6f1">
     <tr>
-      <td align="center" valign="top">
-        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;">
-
-          <!-- HEADER -->
+      <td align="center" style="padding:24px 12px;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:520px;">
           <tr>
-            <td style="background:linear-gradient(135deg,#1d4ed8 0%,#1e40af 100%);border-radius:20px 20px 0 0;padding:44px 40px 38px;text-align:center;border:1px solid #1e40af;border-bottom:none;">
-
-              <!-- Logo pill -->
-              <table cellpadding="0" cellspacing="0" border="0" style="margin:0 auto 24px;">
-                <tr>
-                  <td style="text-align:center;">
-                    <table cellpadding="0" cellspacing="0" border="0" style="margin:0 auto;background:rgba(255,255,255,0.15);border-radius:16px;padding:12px 28px;">
-                      <tr>
-                        <td valign="middle">
-                          <span style="font-size:30px;font-weight:800;color:#ffffff;letter-spacing:-1.5px;font-family:'Segoe UI',Arial,sans-serif;">Settl</span>
-                        </td>
-                        <td valign="middle" style="padding-left:5px;padding-top:10px;">
-                          <table cellpadding="0" cellspacing="0" border="0">
-                            <tr>
-                              <td width="9" height="9" style="width:9px;height:9px;border-radius:5px;background:#4ade80;font-size:0;line-height:0;">&nbsp;</td>
-                            </tr>
-                          </table>
-                        </td>
-                      </tr>
-                    </table>
-                  </td>
-                </tr>
-              </table>
-
-              <!-- Tagline -->
-              <p style="margin:0 0 18px;color:rgba(219,234,254,0.9);font-size:12px;font-weight:700;letter-spacing:0.14em;text-transform:uppercase;">
-                Split now. Settl later.
-              </p>
-
-              <!-- Headline -->
-              <h1 style="margin:0 0 10px;color:#ffffff;font-size:26px;font-weight:800;letter-spacing:-0.5px;line-height:1.25;">
-                Verify your email &#127881;
-              </h1>
-
-              <!-- Sub-headline -->
-              <p style="margin:0;color:rgba(219,234,254,0.85);font-size:14px;line-height:1.6;">
-                You're almost in &mdash; one click to activate your account.
-              </p>
-
+            <td bgcolor="#104a46" style="padding:24px;border-radius:16px 16px 0 0;color:#f2faf4;">
+              <table role="presentation" cellspacing="0" cellpadding="0"><tr>
+                <td width="50"><img src="cid:settl-mark" width="38" height="38" alt="" style="display:block;border:0;"></td>
+                <td style="font-size:30px;font-weight:bold;letter-spacing:-2px;color:#ffffff;">settl<span style="color:#86e6b8;">.</span></td>
+              </tr></table>
+              <h1 style="margin:32px 0 0;font-size:32px;line-height:1.16;letter-spacing:-1px;color:#ffffff;">${heading}</h1>
             </td>
           </tr>
-
-          <!-- BODY -->
           <tr>
-            <td style="background:#ffffff;padding:40px 40px 0;border:1px solid #e5e7eb;border-top:none;border-bottom:none;">
-
-              <!-- Greeting -->
-              <p style="margin:0 0 6px;color:#111827;font-size:16px;font-weight:700;line-height:1.5;">
-                Hey ${safeName} &#128075;
-              </p>
-              <p style="margin:0 0 36px;color:#6b7280;font-size:14px;line-height:1.8;">
-                Thanks for signing up for <strong style="color:#1d4ed8;">Settl</strong> &mdash; the smartest way to split expenses with friends. Click the button below to confirm your email and unlock your account.
-              </p>
-
-              <!-- CTA Button -->
-              <table cellpadding="0" cellspacing="0" border="0" style="margin:0 auto 40px;">
-                <tr>
-                  <td align="center" style="border-radius:14px;background:linear-gradient(135deg,#2563eb,#1d4ed8);">
-                    <a href="${safeVerificationUrl}"
-                       style="display:inline-block;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;padding:17px 52px;border-radius:14px;letter-spacing:0.3px;white-space:nowrap;">
-                      &#9993;&nbsp; Verify My Email &nbsp;&rarr;
-                    </a>
-                  </td>
-                </tr>
-              </table>
-
-              <!-- Divider with label -->
-              <table cellpadding="0" cellspacing="0" border="0" width="100%" style="margin-bottom:24px;">
-                <tr>
-                  <td style="border-top:1px solid #e5e7eb;width:40%;"></td>
-                  <td style="padding:0 14px;white-space:nowrap;color:#9ca3af;font-size:11px;font-weight:700;text-align:center;text-transform:uppercase;letter-spacing:0.1em;">What happens next</td>
-                  <td style="border-top:1px solid #e5e7eb;width:40%;"></td>
-                </tr>
-              </table>
-
-              <!-- 3 Step cards -->
-              <table cellpadding="0" cellspacing="0" border="0" width="100%" style="margin-bottom:32px;">
-
-                <tr><td style="padding-bottom:10px;">
-                  <table cellpadding="0" cellspacing="0" border="0" width="100%" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;">
-                    <tr><td style="padding:16px 20px;">
-                      <table cellpadding="0" cellspacing="0" border="0"><tr>
-                        <td valign="middle" style="padding-right:16px;">
-                          <table cellpadding="0" cellspacing="0" border="0"><tr>
-                            <td width="36" height="36" style="width:36px;height:36px;border-radius:18px;background:#16a34a;text-align:center;vertical-align:middle;font-size:18px;font-weight:900;color:#ffffff;font-family:Arial,sans-serif;line-height:36px;">&#10003;</td>
-                          </tr></table>
-                        </td>
-                        <td valign="middle">
-                          <p style="margin:0;color:#111827;font-size:13.5px;font-weight:700;line-height:1.3;">Your account gets fully activated</p>
-                          <p style="margin:3px 0 0;color:#6b7280;font-size:12px;">Your profile is live and ready to go</p>
-                        </td>
-                      </tr></table>
-                    </td></tr>
-                  </table>
+            <td bgcolor="#ffffff" style="padding:28px;border:1px solid #dbe6dd;border-top:0;border-radius:0 0 16px 16px;font-size:16px;line-height:1.55;">
+              <p style="margin:0 0 12px;">${escapeHtml(greeting)}</p>
+              <p style="margin:0 0 20px;">${description}</p>
+              <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                <tr><td bgcolor="#086a55" style="border-radius:24px;">
+                  <a href="${safeUrl}" style="display:inline-block;padding:13px 22px;line-height:20px;color:#ffffff;font-weight:bold;text-decoration:none;">${action}</a>
                 </td></tr>
-
-                <tr><td style="padding-bottom:10px;">
-                  <table cellpadding="0" cellspacing="0" border="0" width="100%" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;">
-                    <tr><td style="padding:16px 20px;">
-                      <table cellpadding="0" cellspacing="0" border="0"><tr>
-                        <td valign="middle" style="padding-right:16px;">
-                          <table cellpadding="0" cellspacing="0" border="0"><tr>
-                            <td width="36" height="36" style="width:36px;height:36px;border-radius:18px;background:#16a34a;text-align:center;vertical-align:middle;font-size:18px;font-weight:900;color:#ffffff;font-family:Arial,sans-serif;line-height:36px;">&#10003;</td>
-                          </tr></table>
-                        </td>
-                        <td valign="middle">
-                          <p style="margin:0;color:#111827;font-size:13.5px;font-weight:700;line-height:1.3;">Create groups and add expenses</p>
-                          <p style="margin:3px 0 0;color:#6b7280;font-size:12px;">Trips, flatmates, dinners &mdash; track it all</p>
-                        </td>
-                      </tr></table>
-                    </td></tr>
-                  </table>
-                </td></tr>
-
-                <tr><td>
-                  <table cellpadding="0" cellspacing="0" border="0" width="100%" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;">
-                    <tr><td style="padding:16px 20px;">
-                      <table cellpadding="0" cellspacing="0" border="0"><tr>
-                        <td valign="middle" style="padding-right:16px;">
-                          <table cellpadding="0" cellspacing="0" border="0"><tr>
-                            <td width="36" height="36" style="width:36px;height:36px;border-radius:18px;background:#16a34a;text-align:center;vertical-align:middle;font-size:18px;font-weight:900;color:#ffffff;font-family:Arial,sans-serif;line-height:36px;">&#10003;</td>
-                          </tr></table>
-                        </td>
-                        <td valign="middle">
-                          <p style="margin:0;color:#111827;font-size:13.5px;font-weight:700;line-height:1.3;">Settle up with friends via UPI</p>
-                          <p style="margin:3px 0 0;color:#6b7280;font-size:12px;">Zero math, zero awkwardness</p>
-                        </td>
-                      </tr></table>
-                    </td></tr>
-                  </table>
-                </td></tr>
-
               </table>
-
-              <!-- Expiry warning -->
-              <table cellpadding="0" cellspacing="0" border="0" width="100%" style="margin-bottom:32px;">
-                <tr>
-                  <td style="background:#fffbeb;border:1px solid #fde68a;border-radius:12px;padding:16px 20px;">
-                    <table cellpadding="0" cellspacing="0" border="0"><tr>
-                      <td valign="top" style="padding-right:12px;font-size:20px;line-height:1;">&#9200;</td>
-                      <td>
-                        <p style="margin:0;color:#92400e;font-size:13px;line-height:1.7;">
-                          <strong>This link expires in 48 hours.</strong><br/>
-                          <span style="color:#b45309;font-size:12px;">If it expires, you can request a new link from your Settl dashboard.</span>
-                        </p>
-                      </td>
-                    </tr></table>
-                  </td>
-                </tr>
-              </table>
-
-              <!-- Divider -->
-              <hr style="border:none;border-top:1px solid #f3f4f6;margin:0 0 24px;" />
-
-              <!-- Fallback URL -->
-              <p style="margin:0 0 6px;color:#9ca3af;font-size:12px;">Button not working? Copy and paste this link into your browser:</p>
-              <p style="margin:0 0 32px;font-size:11px;line-height:1.6;word-break:break-all;">
-                <a href="${safeVerificationUrl}" style="color:#2563eb;text-decoration:none;">${safeVerificationUrl}</a>
-              </p>
-
+              <p style="margin:14px 0 0;color:#536862;font-size:14px;">${expiry}</p>
             </td>
           </tr>
-
-          <!-- FOOTER -->
-          <tr>
-            <td style="background:#f9fafb;border:1px solid #e5e7eb;border-top:none;border-radius:0 0 20px 20px;padding:24px 40px;text-align:center;">
-              <table cellpadding="0" cellspacing="0" border="0" style="margin:0 auto 12px;">
-                <tr>
-                  <td valign="middle" style="padding-right:6px;">
-                    <span style="font-size:16px;font-weight:800;color:#1d4ed8;letter-spacing:-0.5px;font-family:'Segoe UI',Arial,sans-serif;">Settl</span>
-                  </td>
-                  <td valign="middle" style="padding-top:4px;">
-                    <table cellpadding="0" cellspacing="0" border="0">
-                      <tr>
-                        <td width="7" height="7" style="width:7px;height:7px;border-radius:4px;background:#4ade80;font-size:0;line-height:0;">&nbsp;</td>
-                      </tr>
-                    </table>
-                  </td>
-                  <td valign="middle" style="padding-left:8px;">
-                    <span style="font-size:13px;color:#9ca3af;font-style:italic;">Split now. Settl later.</span>
-                  </td>
-                </tr>
-              </table>
-              <p style="margin:0 0 5px;color:#9ca3af;font-size:11px;">Sent to <span style="color:#6b7280;">${toEmail}</span></p>
-              <p style="margin:0;color:#9ca3af;font-size:11px;">&copy; 2026 Settl &nbsp;&middot;&nbsp; If you didn't sign up, you can safely ignore this email.</p>
-            </td>
-          </tr>
-
+          <tr><td style="padding:16px 24px 0;color:#536862;font-size:13px;line-height:1.55;">${ignore}</td></tr>
         </table>
       </td>
     </tr>
   </table>
-
 </body>
-</html>
-    `.trim(),
-    });
-    console.log(`[EmailService] Verification email sent successfully to ${toEmail}. Message ID: ${info.messageId}`);
-  } catch (error) {
-    console.error(`[EmailService] Failed to send verification email to ${toEmail}:`, error.message);
-    if (process.env.NODE_ENV !== "production") {
-      console.log(`[EmailService] Development fallback active. Verification URL: ${verificationUrl}`);
-      return;
+</html>`;
+
+  return { subject, text, html };
+}
+
+export function buildVerificationEmail(name, url) {
+  return buildAccountEmail(name, url, {
+    path: "/verify-email", subject: "Verify your email for Settl", heading: "Verify your email address",
+    description: "Verify that this email belongs to you to enable shared groups, payments, and account recovery.",
+    action: "Verify my email", expiry: "This link expires in 48 hours.",
+    ignore: "If you didn’t create a Settl account, you can ignore this email.",
+  });
+}
+
+export const PASSWORD_RESET_MINUTES = 30;
+
+export async function sendPasswordResetEmail(email, name, url) {
+  const message = buildAccountEmail(name, url, {
+    path: "/reset-password", subject: "Reset your Settl password", heading: "Reset your password",
+    description: "Use the link below to choose a new password for your Settl account.",
+    action: "Reset my password", expiry: `This link expires in ${PASSWORD_RESET_MINUTES} minutes and can be used once.`,
+    ignore: "If you didn’t request a password reset, you can ignore this email.",
+  });
+  for (const retryDelay of [1_000, 3_000, null]) {
+    try {
+      return await sendAccountEmail(email, message);
+    } catch (error) {
+      if (!isTemporaryMailFailure(error) || retryDelay === null) throw error;
+      await delay(retryDelay);
     }
-    throw error;
   }
-};
+}
+
+export function sendVerificationEmail(email, name, url) {
+  return sendAccountEmail(email, buildVerificationEmail(name, url));
+}
+
+function createAccountMailTransport() {
+  const smtpHost = process.env.SMTP_HOST?.trim();
+  const sender = (smtpHost ? process.env.MAIL_FROM : process.env.GMAIL_USER)?.trim();
+  const user = smtpHost ? process.env.SMTP_USER : sender;
+  const pass = smtpHost ? process.env.SMTP_PASSWORD : process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "");
+  const port = Number(process.env.SMTP_PORT || 587);
+  if (!sender || !user || !pass || (smtpHost && ![465, 587].includes(port))) {
+    throw Object.assign(new Error("Account email sender configuration is incomplete."), { code: "MAIL_CONFIG" });
+  }
+  const transporter = nodemailer.createTransport({
+    ...(smtpHost ? { host: smtpHost, port, secure: port === 465, requireTLS: true } : { service: "gmail" }),
+    auth: { user, pass },
+    connectionTimeout: 8_000,
+    greetingTimeout: 8_000,
+    socketTimeout: 12_000,
+  });
+  return { sender, transporter };
+}
+
+const failedToConnect = error => error?.command === "CONN"
+  && ["ECONNECTION", "ETIMEDOUT", "EDNS", "ESOCKET"].includes(error.code);
+
+export const isTemporaryMailFailure = error => (error?.responseCode >= 400 && error.responseCode < 500)
+  || failedToConnect(error);
+
+export function wasAccountEmailRejected(error) {
+  return (error?.responseCode >= 400 && error.responseCode < 600) || failedToConnect(error)
+    || ["EAUTH", "MAIL_CONFIG"].includes(error?.code);
+}
+
+let senderCheck;
+let senderCheckExpiresAt = 0;
+
+// Only check sender health here. This result must never depend on the recipient.
+export function isAccountMailAvailable() {
+  if (senderCheck && Date.now() < senderCheckExpiresAt) return senderCheck;
+  senderCheckExpiresAt = Infinity;
+  senderCheck = (async () => {
+    try {
+      const { transporter } = createAccountMailTransport();
+      await transporter.verify();
+      return true;
+    } catch {
+      console.warn("Account email sender check failed.");
+      return false;
+    }
+  })().then(available => {
+    senderCheckExpiresAt = Date.now() + (available ? 60_000 : 15_000);
+    return available;
+  });
+  return senderCheck;
+}
+
+async function sendAccountEmail(toEmail, message) {
+  if (process.env.NODE_ENV === "test" && /@(?:example|test)\.com$/i.test(toEmail)) return;
+  const { sender, transporter } = createAccountMailTransport();
+
+  await transporter.sendMail({
+    from: { name: "Settl", address: sender },
+    to: toEmail,
+    attachments: [{
+      filename: "settl-mark.png",
+      path: fileURLToPath(new URL("./settl-mark.png", import.meta.url)),
+      cid: "settl-mark",
+      contentDisposition: "inline",
+    }],
+    ...message,
+  });
+}

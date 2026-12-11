@@ -1,0 +1,154 @@
+.finn-settings header, .finn-settings footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .75rem;
+}
+
+.finn-content, .finn-layout, .finn-chat { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
+.finn-settings label { display: grid; gap: .3rem; font-size: .82rem; font-weight: 650; }
+.finn-settings input:not([type=checkbox]), .finn-compose textarea {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--app-border);
+  border-radius: .7rem;
+  background: var(--surface-container-low);
+  color: var(--on-surface);
+  padding: .6rem .7rem;
+  min-height: 2.7rem;
+  font: inherit;
+}
+
+.finn-button {
+  border: 1px solid var(--app-border);
+  border-radius: .7rem;
+  background: var(--surface-container-low);
+  color: var(--on-surface);
+  min-height: 2.7rem;
+  padding: .5rem .78rem;
+  font-size: .82rem;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: center;
+}
+
+.finn-button:hover:not(:disabled) { border-color: var(--secondary); }
+.finn-button:disabled { opacity: .62; cursor: default; }
+.finn-settings :focus-visible {
+  outline: 2px solid var(--secondary);
+  outline-offset: 2px;
+}
+
+.finn-primary {
+  background: var(--secondary);
+  color: var(--surface);
+  border-color: transparent;
+}
+
+.finn-danger, .finn-error { color: var(--error); }
+.finn-chat { overflow: hidden; }
+.finn-messages {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: .95rem;
+}
+
+.finn-welcome { max-width: 30rem; margin: .4rem auto; }
+.finn-welcome h2 { font-size: 1.32rem; line-height: 1.18; font-weight: 800; letter-spacing: -.035em; }
+.finn-welcome p, .finn-settings p, .finn-settings small { color: var(--on-surface-variant); line-height: 1.5; font-weight: 450; }
+.finn-welcome p { margin: .55rem 0 .85rem; font-size: .88rem; }
+.finn-welcome > div { display: flex; flex-wrap: wrap; gap: .4rem; }
+.finn-welcome .finn-button { text-align: start; }
+.finn-message {
+  min-width: 0;
+  width: fit-content;
+  max-width: min(100%, 49rem);
+  margin-bottom: .85rem;
+  border: 1px solid var(--app-border);
+  border-radius: .95rem;
+  padding: .65rem .9rem;
+  overflow-wrap: anywhere;
+  font-size: .92rem;
+  line-height: 1.6;
+}
+
+.finn-message h3 { font-size: .78rem; color: var(--secondary); margin-bottom: .25rem; font-weight: 800; }
+.finn-user { margin-left: auto; background: var(--app-accent-soft); max-width: 90%; white-space: pre-wrap; }
+.finn-assistant { background: var(--surface-container-low); }
+.finn-assistant > * + * { margin-top: .45rem; }
+.finn-assistant h1, .finn-assistant h2, .finn-assistant h4, .finn-assistant h5, .finn-assistant h6 { font-size: 1rem; font-weight: 800; }
+.finn-assistant ul, .finn-assistant ol { padding-inline-start: 1.3rem; }
+.finn-assistant ul { list-style: disc; }
+.finn-assistant ol { list-style: decimal; }
+.finn-assistant table { display: block; max-width: 100%; overflow-x: auto; white-space: nowrap; }
+.finn-assistant th, .finn-assistant td { padding: .35rem .55rem; border: 1px solid var(--app-border); text-align: left; }
+.finn-assistant pre { max-width: 100%; overflow-x: auto; }
+.finn-assistant a, .finn-settings a { color: var(--secondary); text-decoration: underline; }
+
+.finn-compose { flex: none; display: grid; gap: .45rem; padding: .7rem .8rem; border-top: 1px solid var(--app-border); }
+.finn-compose label, .finn-note, .finn-error { font-size: .82rem; font-weight: 650; }
+.finn-compose-row { display: flex; align-items: end; gap: .5rem; }
+.finn-compose textarea { resize: vertical; max-height: 5rem; font-size: 1rem; }
+.finn-disclosure { font-size: .69rem; line-height: 1.35; color: var(--on-surface-variant); }
+.finn-inline { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.finn-error, .finn-note, .finn-proposal { border: 1px solid var(--app-border); border-radius: .7rem; background: var(--surface-container-low); padding: .6rem .75rem; }
+.finn-note { color: var(--on-surface-variant); }
+.finn-error .finn-inline { margin-top: .45rem; }
+.finn-proposal h3 { font-size: 1rem; font-weight: 800; }
+.finn-proposal dl { margin: .5rem 0 .8rem; }
+.finn-proposal dt { font-weight: 700; }
+.finn-proposal del { margin-right: .45rem; color: var(--on-surface-variant); }
+
+.finn-settings {
+  width: min(calc(100% - 1.25rem), 43rem);
+  max-height: min(90svh, 54rem);
+  margin: auto;
+  border: 1px solid var(--app-border);
+  border-radius: 1rem;
+  background: var(--surface);
+  color: var(--on-surface);
+  padding: 0;
+}
+
+.finn-settings::backdrop { background: rgb(4 16 15 / 62%); }
+.finn-settings-form { display: flex; flex-direction: column; max-height: min(90svh, 54rem); }
+.finn-settings header, .finn-settings footer { padding: .85rem 1rem; }
+.finn-settings header { border-bottom: 1px solid var(--app-border); }
+.finn-settings footer { border-top: 1px solid var(--app-border); justify-content: flex-end; }
+.finn-settings h2 { font-size: clamp(1.05rem, 4vw, 1.4rem); font-weight: 800; }
+.finn-settings h3, .finn-settings legend { font-weight: 800; }
+.finn-settings-body { min-height: 0; overflow: auto; display: grid; gap: .9rem; padding: 1rem; }
+.finn-settings section { display: grid; gap: .6rem; justify-items: start; padding-top: .8rem; border-top: 1px solid var(--app-border); }
+.finn-settings small { display: block; font-size: .77rem; }
+.finn-settings .finn-consent { grid-template-columns: auto 1fr; align-items: start; gap: .55rem; }
+.finn-consent input { margin-top: .24rem; }
+.finn-settings-grid { display: grid; gap: .6rem; width: 100%; }
+.finn-settings fieldset { width: 100%; border: 1px solid var(--app-border); border-radius: .75rem; padding: .65rem; min-width: 0; }
+.finn-settings fieldset > button, .finn-settings .finn-progress { margin-top: .55rem; }
+.finn-settings .finn-progress { display: flex; align-items: center; gap: .5rem; }
+.finn-progress progress { width: min(14rem, 100%); accent-color: var(--secondary); }
+
+.finn-planning-details { width: 100%; }
+.finn-planning-details summary, .finn-references summary { color: var(--secondary); cursor: pointer; font-weight: 700; }
+.finn-planning-details[open] summary, .finn-references[open] summary { margin-bottom: .4rem; }
+.finn-references { padding-top: .4rem; border-top: 1px solid var(--app-border); font-size: .78rem; }
+
+@media (min-width: 560px) {
+  .finn-settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (min-width: 1024px) {
+  .finn-panel[data-view="expanded"] :is(.finn-messages, .finn-compose) {
+    padding-inline: max(1.4rem, calc((100% - 48rem) / 2));
+  }
+  .finn-panel[data-view="expanded"] .finn-messages { padding-block: 1.3rem; }
+  .finn-panel[data-view="expanded"] .finn-welcome { margin: 2.3rem auto; }
+}
+
+@media (max-height: 500px) {
+  .finn-compose { max-height: 65%; overflow-y: auto; }
+}

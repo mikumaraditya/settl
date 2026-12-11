@@ -10,7 +10,7 @@ import app from "../src/app.js";
 import Group from "../src/models/Group.js";
 import Notification from "../src/models/Notification.js";
 import User from "../src/models/User.js";
-import { getTestDbConfig } from "./testDbHelper.mjs";
+import { connectTestDatabase, disconnectTestDatabase } from "./testDbHelper.mjs";
 
 describe("Persistent notification routes", () => {
   let owner;
@@ -42,8 +42,7 @@ describe("Persistent notification routes", () => {
     .set("Authorization", `Bearer ${token}`);
 
   before(async () => {
-    const { testUri } = getTestDbConfig();
-    await mongoose.connect(testUri);
+    await connectTestDatabase();
     process.env.JWT_SECRET ||= "settl-notification-routes-test-secret";
 
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -86,7 +85,7 @@ describe("Persistent notification routes", () => {
       await User.deleteMany({ _id: { $in: userIds } });
     }
     if (group?._id) await Group.deleteOne({ _id: group._id });
-    await mongoose.disconnect();
+    await disconnectTestDatabase();
   });
 
   it("requires an authenticated, verified account", async () => {
@@ -102,7 +101,7 @@ describe("Persistent notification routes", () => {
     for (let index = 0; index < 32; index += 1) {
       await makeNotification(owner, {
         title: `Own ${index}`,
-        createdAt: new Date(baseTime + index * 1000),
+        createdAt: new Date(baseTime + Math.floor(index / 4) * 1000),
       });
     }
     await makeNotification(otherUser, { title: "Private to another user" });
@@ -121,6 +120,17 @@ describe("Persistent notification routes", () => {
     assert.equal(response.body.notifications[0].persistent, true);
     assert.equal(response.body.notifications[0].read, false);
     assert.equal(response.body.unreadCount, 32, "unread count includes older active notifications and excludes other users/deleted records");
+    const older = await asUser(ownerToken).query({ before: response.body.nextCursor });
+    assert.equal(older.status, 200);
+    assert.deepEqual(older.body.notifications.map(alert => alert.title), ["Own 1", "Own 0"]);
+    assert.equal(older.body.nextCursor, null);
+
+    await Notification.updateMany({ user: owner._id, title: { $nin: ["Own 1", "Own 0"] } }, { readAt: new Date() });
+    const unread = await asUser(ownerToken).query({ unread: 1 });
+    assert.equal(unread.status, 200);
+    assert.deepEqual(unread.body.notifications.map(alert => alert.title), ["Own 1", "Own 0"]);
+    assert.equal(unread.body.unreadCount, 2);
+    assert.equal((await asUser(ownerToken).query({ before: "invalid" })).status, 400);
   });
 
   it("marks only an owned active notification as read", async () => {
@@ -204,5 +214,33 @@ describe("Persistent notification routes", () => {
     assert.equal(list.status, 200);
     assert.equal(list.body.notifications.some(item => item.id === ownActive._id.toString()), false);
     assert.equal(list.body.unreadCount, 0, "clearing notifications should reset the unread count");
+  });
+
+  it("excludes old alerts and unread counts for groups the user can no longer access", async () => {
+    const formerGroup = await Group.create({
+      name: "Former membership",
+      createdBy: otherUser.id,
+      members: [{ user: otherUser.id, role: "admin" }],
+    });
+    const orphanedGroup = new mongoose.Types.ObjectId();
+    const hidden = [];
+    for (const groupId of [formerGroup._id, orphanedGroup]) {
+      hidden.push(await Notification.create({
+        user: owner.id, group: groupId, type: "payment",
+        title: "Old payment", body: "Past alert", dedupeKey: `inaccessible:${groupId}`,
+      }));
+    }
+    const visible = await makeNotification(owner, { title: "Accessible reminder" });
+    const response = await asUser(ownerToken);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.groupIds, [group.id]);
+    assert.deepEqual(response.body.notifications.map(item => item.id), [visible.id]);
+    assert.equal(response.body.unreadCount, 1);
+    for (const notification of hidden) {
+      const result = await request(app).patch(`/api/notifications/${notification.id}/read`)
+        .set("Authorization", `Bearer ${ownerToken}`);
+      assert.equal(result.status, 404);
+    }
+    await Group.deleteOne({ _id: formerGroup._id });
   });
 });

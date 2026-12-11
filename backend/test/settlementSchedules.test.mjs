@@ -1,31 +1,35 @@
 import test, { before, after } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import express from "express";
 import request from "supertest";
-import mongoose from "mongoose";
-import { createHash } from "node:crypto";
 import jwt from "jsonwebtoken";
+import { createHash, randomUUID } from "node:crypto";
+import mongoose from "mongoose";
 import dotenv from "dotenv";
 dotenv.config();
 
 import settlementsRouter from "../src/routes/settlements.js";
 import expensesRouter from "../src/routes/expenses.js";
+import groupsRouter from "../src/routes/groups.js";
 import notificationsRouter from "../src/routes/notifications.js";
 import User from "../src/models/User.js";
 import Group from "../src/models/Group.js";
 import Expense from "../src/models/Expense.js";
 import Settlement from "../src/models/Settlement.js";
+import PreparedUpiTransfer from "../src/models/PreparedUpiTransfer.js";
 import SettlementSchedule from "../src/models/SettlementSchedule.js";
 import ActivityLog from "../src/models/ActivityLog.js";
 import Notification from "../src/models/Notification.js";
 import { processSettlementScheduleReminders } from "../src/services/settlementReminderWorker.js";
-import { getTestDbConfig } from "./testDbHelper.mjs";
+import { connectTestDatabase, disconnectTestDatabase } from "./testDbHelper.mjs";
 import { reserveGroupMutation, releaseGroupMutation } from "../src/utils/groupMutation.js";
 
 const app = express();
 app.use(express.json());
 app.use("/api/settlements", settlementsRouter);
 app.use("/api/expenses", expensesRouter);
+app.use("/api/groups", groupsRouter);
 app.use("/api/notifications", notificationsRouter);
 
 const JWT_SECRET = process.env.JWT_SECRET || "default_super_secret_jwt_key_123";
@@ -49,8 +53,7 @@ let scheduleId;
 let initialExpense;
 
 before(async () => {
-  const { testUri, testDbName } = getTestDbConfig();
-  await mongoose.connect(testUri);
+  const testDbName = await connectTestDatabase();
   await Promise.all([Settlement.syncIndexes(), SettlementSchedule.syncIndexes(), Notification.syncIndexes()]);
 
   const stamp = Date.now();
@@ -100,14 +103,22 @@ after(async () => {
   if (userA?._id) {
     await User.deleteMany({ _id: { $in: [userA._id, userB._id, userC._id, userD._id] } });
   }
-  if (mongoose.connection.readyState) await mongoose.disconnect();
+  await disconnectTestDatabase();
 });
 
-test("settlement confirmations and other lifecycle actions safely replay by exact settlement id", async () => {
+test("settlement actions release the group before success and safely replay by exact settlement id", async (t) => {
   const retryGroup = await Group.create({
     name: `Targeted settlement lifecycle group ${Date.now()}`,
     members: [{ user: userA._id }, { user: userB._id }],
     createdBy: userA._id,
+  });
+  const updateGroup = Group.updateOne;
+  t.mock.method(Group, "updateOne", async function (filter, update, ...options) {
+    if (String(filter._id) === retryGroup.id && update.$set?.financialMutationId === null) {
+      // A slow database should not let the response race the unlock.
+      await delay(75);
+    }
+    return updateGroup.call(this, filter, update, ...options);
   });
   try {
     await Expense.create({
@@ -236,22 +247,19 @@ test("retrying completed settlement actions repairs linked schedule transitions 
     const groupPayload = { groupId: retryGroup._id.toString() };
     const dueDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const createAcceptedSchedule = async () => {
-      const proposed = await request(app)
-        .post("/api/settlements/schedule")
-        .set("Authorization", `Bearer ${tokenA}`)
-        .send({
-          ...groupPayload,
-          toUserId: userB._id.toString(),
-          amount: 40,
-          dueDate,
-        });
-      assert.equal(proposed.status, 201, JSON.stringify(proposed.body));
+      const proposed = await SettlementSchedule.create({
+        group: groupPayload.groupId,
+        from: userA._id,
+        to: userB._id,
+        amount: 40,
+        dueDate: new Date(dueDate + "T12:00:00.000Z"),
+      });
       const accepted = await request(app)
-        .post(`/api/settlements/schedule/${proposed.body._id}/respond`)
+        .post(`/api/settlements/schedule/${proposed._id.toString()}/respond`)
         .set("Authorization", `Bearer ${tokenB}`)
         .send({ action: "accept" });
       assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
-      return proposed.body;
+      return proposed;
     };
     const createScheduledPayment = async (schedule) => {
       const payment = await request(app)
@@ -472,19 +480,16 @@ test("retrying an accepted-schedule payment reuses its existing settlement link"
     });
 
     const dueDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const proposed = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .send({
-        groupId: retryGroup._id.toString(),
-        toUserId: userB._id.toString(),
-        amount: 100,
-        dueDate,
-      });
-    assert.equal(proposed.status, 201, JSON.stringify(proposed.body));
+    const proposed = await SettlementSchedule.create({
+      group: retryGroup._id,
+      from: userA._id,
+      to: userB._id,
+      amount: 100,
+      dueDate: new Date(dueDate + "T12:00:00.000Z"),
+    });
 
     const accepted = await request(app)
-      .post(`/api/settlements/schedule/${proposed.body._id}/respond`)
+      .post(`/api/settlements/schedule/${proposed._id.toString()}/respond`)
       .set("Authorization", `Bearer ${tokenB}`)
       .send({ action: "accept" });
     assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
@@ -493,7 +498,7 @@ test("retrying an accepted-schedule payment reuses its existing settlement link"
       groupId: retryGroup._id.toString(),
       toUserId: userB._id.toString(),
       amount: 100,
-      scheduleId: proposed.body._id,
+      scheduleId: proposed._id.toString(),
     };
     const key = `scheduled-payment-retry-${Date.now()}`;
     const first = await request(app)
@@ -511,7 +516,7 @@ test("retrying an accepted-schedule payment reuses its existing settlement link"
     assert.equal(replay.status, 200, JSON.stringify(replay.body));
     assert.equal(replay.body._id, first.body._id);
 
-    const storedSchedule = await SettlementSchedule.findById(proposed.body._id).lean();
+    const storedSchedule = await SettlementSchedule.findById(proposed._id.toString()).lean();
     assert.equal(storedSchedule.status, "payment_pending");
     assert.equal(String(storedSchedule.paymentSettlement), first.body._id);
     assert.equal(await Settlement.countDocuments({ group: retryGroup._id }), 1);
@@ -526,148 +531,17 @@ test("retrying an accepted-schedule payment reuses its existing settlement link"
   }
 });
 
-test("schedule proposal idempotency replays the same proposal and rejects changed details", async () => {
-  const retryGroup = await Group.create({
-    name: `Schedule proposal idempotency group ${Date.now()}`,
-    members: [{ user: userA._id }, { user: userB._id }],
-    createdBy: userA._id,
-  });
-  try {
-    await Expense.create({
-      description: "Schedule proposal idempotency debt",
-      amount: 1000,
-      paidBy: userB._id,
-      group: retryGroup._id,
-      splits: [
-        { user: userA._id, amount: 500 },
-        { user: userB._id, amount: 500 },
-      ],
-    });
-
-    const dueDate = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const payload = {
-      groupId: retryGroup._id.toString(),
-      toUserId: userB._id.toString(),
-      amount: 125,
-      dueDate,
-    };
-    const key = `schedule-proposal-retry-${Date.now()}`;
-
-    const invalidKey = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .set("Idempotency-Key", "short")
-      .send(payload);
-    assert.equal(invalidKey.status, 400);
-
-    const first = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .set("Idempotency-Key", key)
-      .send(payload);
-    assert.equal(first.status, 201, JSON.stringify(first.body));
-    assert.equal(first.body.status, "proposed");
-
-    const replay = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .set("Idempotency-Key", key)
-      .send(payload);
-    assert.equal(replay.status, 200, JSON.stringify(replay.body));
-    assert.equal(replay.body._id, first.body._id);
-    assert.equal(await SettlementSchedule.countDocuments({ group: retryGroup._id }), 1);
-
-    const changedDetails = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .set("Idempotency-Key", key)
-      .send({ ...payload, amount: 150 });
-    assert.equal(changedDetails.status, 409);
-    assert.equal(changedDetails.body.code, "IDEMPOTENCY_KEY_REUSED");
-    assert.equal(await SettlementSchedule.countDocuments({ group: retryGroup._id }), 1);
-
-    const accepted = await request(app)
-      .post(`/api/settlements/schedule/${first.body._id}/respond`)
-      .set("Authorization", `Bearer ${tokenB}`)
-      .send({ action: "accept" });
-    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
-
-    const replayAfterTransition = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .set("Idempotency-Key", key)
-      .send(payload);
-    assert.equal(replayAfterTransition.status, 200, JSON.stringify(replayAfterTransition.body));
-    assert.equal(replayAfterTransition.body._id, first.body._id);
-    assert.equal(replayAfterTransition.body.status, "accepted");
-    assert.equal(await SettlementSchedule.countDocuments({ group: retryGroup._id }), 1);
-  } finally {
-    await Promise.all([
-      Settlement.deleteMany({ group: retryGroup._id }),
-      Expense.deleteMany({ group: retryGroup._id }),
-      SettlementSchedule.deleteMany({ group: retryGroup._id }),
-      ActivityLog.deleteMany({ group: retryGroup._id }),
-      Group.deleteOne({ _id: retryGroup._id }),
-    ]);
-  }
+test("new shared proposals are retired without writing a schedule", async () => {
+  const before = await SettlementSchedule.countDocuments({ group: groupId });
+  const response = await request(app)
+    .post("/api/settlements/schedule")
+    .set("Authorization", `Bearer ${tokenA}`)
+    .send({ groupId, toUserId: userB._id.toString(), amount: 300 });
+  assert.equal(response.status, 410);
+  assert.equal(await SettlementSchedule.countDocuments({ group: groupId }), before);
 });
 
-test("a retry of a schedule whose due date has passed still replays its original record", async () => {
-  const retryGroup = await Group.create({
-    name: `Past schedule retry group ${Date.now()}`,
-    members: [{ user: userA._id }, { user: userB._id }],
-    createdBy: userA._id,
-  });
-  try {
-    const dueDate = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const payload = {
-      groupId: retryGroup._id.toString(),
-      toUserId: userB._id.toString(),
-      amount: 75,
-      dueDate,
-    };
-    const key = `past-schedule-retry-${Date.now()}`;
-    const idempotencyHash = createHash("sha256").update(JSON.stringify({
-      groupId: payload.groupId,
-      from: userA._id.toString(),
-      to: payload.toUserId,
-      amountPaise: 7500,
-      dueDate,
-      timeZone: null,
-    })).digest("hex");
-    const existing = await SettlementSchedule.create({
-      group: retryGroup._id,
-      from: userA._id,
-      to: userB._id,
-      amount: payload.amount,
-      dueDate: new Date(`${dueDate}T12:00:00.000Z`),
-      status: "accepted",
-      active: true,
-      idempotencyKey: key,
-      idempotencyHash,
-    });
-
-    const replay = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .set("Idempotency-Key", key)
-      .send(payload);
-    assert.equal(replay.status, 200, JSON.stringify(replay.body));
-    assert.equal(replay.body._id, existing._id.toString());
-    assert.equal(replay.body.status, "accepted");
-    assert.equal(await SettlementSchedule.countDocuments({ group: retryGroup._id }), 1);
-  } finally {
-    await Promise.all([
-      Settlement.deleteMany({ group: retryGroup._id }),
-      SettlementSchedule.deleteMany({ group: retryGroup._id }),
-      ActivityLog.deleteMany({ group: retryGroup._id }),
-      Group.deleteOne({ _id: retryGroup._id }),
-    ]);
-  }
-});
-
-test("payer can propose a date without changing the group's debt", async () => {
-  const today = new Date().toISOString().slice(0, 10);
+test("existing proposals are private and do not change group debt", async () => {
   const due = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
   const unrelatedExpense = await Expense.create({
@@ -678,22 +552,21 @@ test("payer can propose a date without changing the group's debt", async () => {
     splits: [{ user: userC._id, amount: 25 }],
   });
 
-  const create = await request(app)
-    .post("/api/settlements/schedule")
-    .set("Authorization", `Bearer ${tokenA}`)
-    .send({ groupId, toUserId: userB._id.toString(), amount: 300, dueDate: due });
-
-  assert.equal(create.status, 201, JSON.stringify(create.body));
-  assert.equal(create.body.status, "proposed");
-  assert.equal(create.body.amount, 300);
-  const scheduleSourceIds = new Set(create.body.sourceExpenseIds.map(String));
-  assert.equal(scheduleSourceIds.has(initialExpense._id.toString()), true);
-  assert.equal(
-    scheduleSourceIds.has(unrelatedExpense._id.toString()),
-    true,
-    "group-wide debt simplification uses expenses across all members as its ledger snapshot",
-  );
-  scheduleId = create.body._id;
+  const proposal = await SettlementSchedule.create({
+    group: groupId,
+    from: userA._id,
+    to: userB._id,
+    amount: 300,
+    dueDate: new Date(due + "T12:00:00.000Z"),
+    sourceExpenseIds: [initialExpense._id, unrelatedExpense._id],
+  });
+  scheduleId = proposal._id.toString();
+  await ActivityLog.create({
+    group: groupId,
+    actor: userA._id,
+    type: "schedule_proposed",
+    meta: { fromId: userA._id.toString(), toId: userB._id.toString(), amount: 300 },
+  });
 
   const privateScheduleList = await request(app)
     .get(`/api/settlements/schedules/${groupId}`)
@@ -725,14 +598,6 @@ test("payer can propose a date without changing the group's debt", async () => {
   assert.equal(snapshot.body.scheduleRequests.length, 1);
   assert.equal(snapshot.body.scheduleRequests[0].status, "proposed");
 
-  const pastDate = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  const invalid = await request(app)
-    .post("/api/settlements/schedule")
-    .set("Authorization", `Bearer ${tokenA}`)
-    .send({ groupId, toUserId: userB._id.toString(), amount: 50, dueDate: pastDate });
-  assert.equal(invalid.status, 400);
-  assert.match(invalid.body.message, /past/i);
-  assert.ok(today);
 });
 
 test("only the receiver can accept; accepted schedule remains separate from payment", async () => {
@@ -748,17 +613,6 @@ test("only the receiver can accept; accepted schedule remains separate from paym
     .send({ action: "accept" });
   assert.equal(accepted.status, 200);
   assert.equal(accepted.body.status, "accepted");
-
-  const duplicate = await request(app)
-    .post("/api/settlements/schedule")
-    .set("Authorization", `Bearer ${tokenA}`)
-    .send({
-      groupId,
-      toUserId: userB._id.toString(),
-      amount: 100,
-      dueDate: new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-    });
-  assert.equal(duplicate.status, 409);
 
   // The worker sends one persistent reminder to each participant the day before.
   const today = new Date().toISOString().slice(0, 10);
@@ -794,10 +648,11 @@ test("only the receiver can accept; accepted schedule remains separate from paym
 
   assert.equal(payerNotifications.status, 200);
   assert.equal(receiverNotifications.status, 200);
-  assert.equal(payerNotifications.body.notifications.length, 1);
-  assert.equal(receiverNotifications.body.notifications.length, 1);
-  assert.equal(otherMemberNotifications.body.notifications.length, 0, "non-participants must not see schedule reminders");
-  assert.equal(payerNotifications.body.notifications[0].type, "settlement_schedule_reminder");
+  const scheduleAlerts = response => response.body.notifications.filter(item => item.scheduleId === String(scheduleId));
+  assert.equal(scheduleAlerts(payerNotifications).length, 1);
+  assert.equal(scheduleAlerts(receiverNotifications).length, 1);
+  assert.equal(scheduleAlerts(otherMemberNotifications).length, 0, "non-participants must not see schedule reminders");
+  assert.equal(scheduleAlerts(payerNotifications)[0].type, "settlement_schedule_reminder");
   const markAllPayerRead = await request(app)
     .patch("/api/notifications/read-all")
     .set("Authorization", `Bearer ${tokenA}`);
@@ -811,7 +666,7 @@ test("only the receiver can accept; accepted schedule remains separate from paym
   assert.equal(dayBeforeRows.length, 2);
   assert.ok(dayBeforeRows.every((item) => item.reminderStage === "day_before"));
 
-  const receiverReminderId = receiverNotifications.body.notifications[0].id;
+  const receiverReminderId = scheduleAlerts(receiverNotifications)[0].id;
   const unauthorizedRead = await request(app)
     .patch(`/api/notifications/${receiverReminderId}/read`)
     .set("Authorization", `Bearer ${tokenA}`);
@@ -836,10 +691,9 @@ test("only the receiver can accept; accepted schedule remains separate from paym
   const receiverNotificationsAfterDue = await request(app)
     .get("/api/notifications")
     .set("Authorization", `Bearer ${tokenB}`);
-  assert.equal(payerNotificationsAfterDue.body.notifications.length, 2);
-  assert.equal(receiverNotificationsAfterDue.body.notifications.length, 2);
+  assert.equal(scheduleAlerts(payerNotificationsAfterDue).length, 2);
   assert.equal(
-    receiverNotificationsAfterDue.body.notifications.filter((item) => item.type === "settlement_schedule_reminder").length,
+    scheduleAlerts(receiverNotificationsAfterDue).filter((item) => item.type === "settlement_schedule_reminder").length,
     2,
   );
   const allReminderRows = await Notification.find({ schedule: scheduleId }).lean();
@@ -1034,29 +888,6 @@ test("settlement and schedule transitions respect an active group mutation lock"
   }
 });
 
-test("blank due date defaults to fifteen calendar days", async () => {
-  const todayUtc = new Date().toISOString().slice(0, 10);
-  const expectedDate = new Date(`${todayUtc}T12:00:00.000Z`);
-  expectedDate.setUTCDate(expectedDate.getUTCDate() + 15);
-  const expectedDueDate = expectedDate.toISOString().slice(0, 10);
-
-  const create = await request(app)
-    .post("/api/settlements/schedule")
-    .set("Authorization", `Bearer ${tokenA}`)
-    .send({
-      groupId,
-      toUserId: userB._id.toString(),
-      amount: 50,
-      dueDate: null,
-      timeZone: "UTC",
-    });
-
-  assert.equal(create.status, 201, JSON.stringify(create.body));
-  assert.equal(create.body.dueDate.slice(0, 10), expectedDueDate);
-  assert.equal(create.body.status, "proposed");
-});
-
-
 test("group financial mutation leases serialize writes and prevent stale owners from releasing a newer lease", async () => {
   const first = await reserveGroupMutation(groupId, userA._id);
   assert.ok(first, "the first financial mutation should acquire the group lease");
@@ -1094,7 +925,7 @@ test("group financial mutation leases serialize writes and prevent stale owners 
   assert.equal(storedGroup.activeMutations, 0);
 });
 
-test("expense creation and settlement scheduling return a conflict while another financial write owns the group", async () => {
+test("expense creation returns a conflict while another financial write owns the group", async () => {
   const reservation = await reserveGroupMutation(groupId, userA._id);
   assert.ok(reservation);
 
@@ -1112,19 +943,7 @@ test("expense creation and settlement scheduling return a conflict while another
         splitType: "equal",
       });
 
-    const schedule = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .send({
-        groupId,
-        toUserId: userB._id.toString(),
-        amount: 20,
-        dueDate: new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-        timeZone: "UTC",
-      });
-
     assert.equal(expense.status, 409, JSON.stringify(expense.body));
-    assert.equal(schedule.status, 409, JSON.stringify(schedule.body));
     assert.equal(await Expense.countDocuments({ group: group._id }), expensesBefore);
     assert.equal(await SettlementSchedule.countDocuments({ group: group._id }), schedulesBefore);
   } finally {
@@ -1132,7 +951,238 @@ test("expense creation and settlement scheduling return a conflict while another
   }
 });
 
-test("an overdue settlement is expired before the receiver can confirm it", async () => {
+test("UPI checks are current and a prepared transfer can still be recorded after a change", async () => {
+  const group = await Group.create({
+    name: "UPI preflight and recovery", createdBy: userA.id,
+    members: [{ user: userA.id }, { user: userB.id }, { user: userC.id }],
+  });
+  const expense = await Expense.create({
+    group: group.id, description: "Lunch", amount: 200, paidBy: userB.id,
+    splits: [{ user: userA.id, amount: 100 }, { user: userB.id, amount: 100 }],
+  });
+  const payment = { groupId: group.id, toUserId: userB.id, amount: 100 };
+  const post = (path, data, token = tokenA) => request(app).post("/api/settlements/" + path)
+    .set("Authorization", `Bearer ${token}`).send(data);
+  await User.updateOne({ _id: userB.id }, { $set: { upiId: "original@oksbi" } });
+  const prepared = await post("prepare-upi", payment).expect(200);
+  assert.equal(prepared.body.to.upiId, "original@oksbi");
+  assert.equal(await Settlement.countDocuments({ group: group.id }), 0);
+  const transfer = { ...payment, upiIntent: prepared.body.upiIntent };
+  const freshPayerToken = jwt.sign({ id: userA.id, email: userA.email, jti: "second-test-session" }, JWT_SECRET, { expiresIn: "1h" });
+  const loadDraft = token => request(app).get(`/api/settlements/simplify/${group.id}?breakdown=1`)
+    .set("Authorization", `Bearer ${token}`).expect(200);
+  assert.deepEqual((await loadDraft(freshPayerToken)).body.preparedUpi, prepared.body);
+  assert.equal((await loadDraft(tokenB)).body.preparedUpi, null);
+  const recheck = await post("prepare-upi", transfer).expect(200);
+  assert.equal(recheck.body.upiIntent, transfer.upiIntent);
+  assert.equal((await post("settle", transfer).expect(400)).body.code, "UPI_REFERENCE_REQUIRED");
+  await post("settle", { ...transfer, toUserId: userC.id, recordSentTransfer: true, upiReference: "BANKTEST123" }).expect(400);
+  await post("settle", { ...transfer, amount: 101, recordSentTransfer: true, upiReference: "BANKTEST123" }).expect(400);
+  await post("settle", { ...transfer, recordSentTransfer: true, upiReference: "BANKTEST123" }, tokenC).expect(400);
+  await post("settle", { ...payment, recordSentTransfer: true, upiReference: "BANKTEST123" }).expect(400);
+
+  await User.updateOne({ _id: userB.id }, { $set: { upiId: "updated@oksbi" } });
+  await post("prepare-upi", transfer).expect(409);
+  assert.equal((await post("prepare-upi", payment).expect(409)).body.code, "UPI_DRAFT_EXISTS");
+  await request(app).put(`/api/expenses/${expense.id}`).set("Authorization", `Bearer ${tokenB}`)
+    .send({ description: "Corrected lunch", amount: 120, splitType: "equal", members: [userA.id, userB.id] }).expect(200);
+  await post("prepare-upi", transfer).expect(409);
+  const conflict = await post("settle", { ...transfer, upiReference: "BANKTEST123" }).expect(409);
+  assert.equal(conflict.body.code, "UPI_PAYMENT_CHANGED");
+  await post("settle", { ...transfer, recordSentTransfer: true }).expect(400);
+  const recovered = { ...transfer, recordSentTransfer: true, upiReference: "BANKTEST123" };
+  const recorded = await post("settle", recovered, freshPayerToken).expect(201);
+  assert.equal(recorded.body.status, "pending");
+  assert.equal(recorded.body.amount, 100);
+  assert.equal((await post("settle", recovered).expect(200)).body._id, recorded.body._id);
+  await post("settle", { ...recovered, upiReference: "DIFFERENT-REFERENCE" }).expect(409);
+  assert.match((await post("prepare-upi", transfer).expect(409)).body.message, /already recorded/);
+  assert.equal((await loadDraft(freshPayerToken)).body.preparedUpi, null);
+  await post("confirm", { groupId: group.id, settlementId: recorded.body._id }, tokenB).expect(200);
+  const statement = await request(app).get(`/api/groups/${group.id}/statement`).set("Authorization", `Bearer ${tokenA}`).expect(200);
+  assert.equal(statement.body.payments.length, 1);
+  assert.equal(statement.body.balances.find(member => member.id === userA.id).paise, 4000);
+
+  await Expense.create({
+    group: group.id, description: "New expense", amount: 200, paidBy: userB.id,
+    splits: [{ user: userA.id, amount: 100 }, { user: userB.id, amount: 100 }],
+  });
+  const currentPayment = { ...payment, amount: 60 };
+  const current = await post("prepare-upi", currentPayment).expect(200);
+  assert.equal(current.body.to.upiId, "updated@oksbi");
+  const anotherReceipt = { ...currentPayment, upiIntent: current.body.upiIntent, recordSentTransfer: true };
+  const duplicate = await post("settle", { ...currentPayment, upiIntent: current.body.upiIntent, upiReference: "banktest123" }).expect(409);
+  assert.match(duplicate.body.message, /already recorded/);
+  const discard = token => request(app).delete(`/api/settlements/prepare-upi/${group.id}`)
+    .set("Authorization", `Bearer ${token}`).send({ upiIntent: current.body.upiIntent }).expect(204);
+  await discard(tokenC);
+  assert.equal((await loadDraft(tokenA)).body.preparedUpi.upiIntent, current.body.upiIntent);
+  await discard(freshPayerToken);
+  assert.equal((await loadDraft(tokenA)).body.preparedUpi, null);
+  await post("settle", { ...anotherReceipt, upiReference: "BANKTEST124" }).expect(409);
+
+  const final = await post("prepare-upi", currentPayment).expect(200);
+  const expiresAt = new Date(Date.now() - 60_000);
+  const claims = jwt.decode(final.body.upiIntent);
+  const expiredIntent = jwt.sign({ ...claims, exp: Math.floor(expiresAt.getTime() / 1000) }, JWT_SECRET);
+  await PreparedUpiTransfer.updateOne({ group: group.id, payer: userA.id }, {
+    $set: { upiIntent: expiredIntent, expiresAt },
+  });
+  assert.equal((await loadDraft(freshPayerToken)).body.preparedUpi.requiresReceipt, true);
+  const saved = { ...currentPayment, upiIntent: expiredIntent };
+  await post("prepare-upi", saved).expect(400);
+  await post("settle", saved).expect(400);
+  await post("settle", { ...saved, recordSentTransfer: true }).expect(400);
+  const afterExpiry = { ...saved, recordSentTransfer: true, upiReference: "BANKTEST124" };
+  const recordedAfterExpiry = await post("settle", afterExpiry, freshPayerToken).expect(201);
+  assert.equal(recordedAfterExpiry.body.status, "pending");
+  assert.equal((await post("settle", afterExpiry).expect(200)).body._id, recordedAfterExpiry.body._id);
+  assert.equal(await PreparedUpiTransfer.exists({ group: group.id, payer: userA.id }), null);
+});
+
+test("saved UPI recovery after key rotation requires the original draft and records once", async () => {
+  const group = await Group.create({
+    name: "UPI key rotation", createdBy: userA.id,
+    members: [{ user: userA.id }, { user: userB.id }, { user: userC.id }],
+  });
+  await Expense.create({
+    group: group.id, description: "Original expense", amount: 200, paidBy: userB.id,
+    splits: [{ user: userA.id, amount: 100 }, { user: userB.id, amount: 100 }],
+  });
+  await User.updateOne({ _id: userB.id }, { $set: { upiId: "recovery@oksbi" } });
+  const fields = { groupId: group.id, toUserId: userB.id, amount: 100 };
+  const post = (path, data, token) => request(app).post("/api/settlements/" + path)
+    .set("Authorization", `Bearer ${token}`).send(data);
+  const prepared = await post("prepare-upi", fields, tokenA).expect(200);
+  const previousSecret = process.env.JWT_SECRET;
+  const rotated = randomUUID();
+  process.env.JWT_SECRET = rotated;
+  const session = user => jwt.sign({ id: user.id }, rotated, { expiresIn: "1h" });
+  try {
+    const newPayer = session(userA);
+    const draft = { ...fields, upiIntent: prepared.body.upiIntent };
+    const claim = { ...draft, recordSentTransfer: true, upiReference: "ROTATED-UTR-100" };
+    await post("settle", draft, newPayer).expect(400);
+    await post("settle", { ...claim, amount: 99 }, newPayer).expect(400);
+    await post("settle", { ...claim, upiIntent: draft.upiIntent + "x" }, newPayer).expect(400);
+    await post("settle", claim, session(userC)).expect(400);
+    const recorded = await post("settle", claim, newPayer).expect(201);
+    assert.equal(recorded.body.status, "pending");
+    assert.equal(recorded.body.preparedUpiTokenHash, undefined);
+    assert.equal((await post("settle", claim, newPayer).expect(200)).body._id, recorded.body._id);
+    await post("confirm", { groupId: group.id, settlementId: recorded.body._id }, session(userB)).expect(200);
+    assert.equal(await Settlement.countDocuments({ group: group.id, status: "confirmed" }), 1);
+  } finally {
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+});
+
+test("repairs missing and unlinked legacy scheduled payments without duplicating them", async () => {
+  for (const interruption of ["before-payment", "before-legacy-link"]) {
+    const group = await Group.create({
+      name: interruption, createdBy: userA.id, members: [{ user: userA.id }, { user: userB.id }],
+    });
+    await Expense.create({
+      group: group.id, description: "Scheduled expense", amount: 100, paidBy: userB.id,
+      splits: [{ user: userA.id, amount: 50 }, { user: userB.id, amount: 50 }],
+    });
+    const schedule = await SettlementSchedule.create({
+      group: group.id, from: userA.id, to: userB.id, amount: 50, status: "payment_pending",
+      dueDate: new Date(Date.now() + 86400000), active: true,
+      paymentSettlement: interruption === "before-payment" ? new mongoose.Types.ObjectId() : null,
+    });
+    const key = "restart-schedule-" + interruption;
+    const requestBody = { groupId: group.id, toUserId: userB.id, amount: 50, scheduleId: schedule.id };
+    let previous;
+    if (interruption === "before-legacy-link") {
+      const idempotencyHash = createHash("sha256").update(JSON.stringify({
+        groupId: group.id, from: userA.id, to: userB.id, amountPaise: 5000, scheduleId: schedule.id,
+      })).digest("hex");
+      previous = await Settlement.create({
+        group: group.id, from: userA.id, to: userB.id, amount: 50, status: "pending", idempotencyKey: key, idempotencyHash,
+      });
+    }
+    await request(app).get(`/api/settlements/simplify/${group.id}`)
+      .set("Authorization", `Bearer ${tokenA}`).expect(200);
+    const repaired = await SettlementSchedule.findById(schedule.id);
+    assert.equal(repaired.status, previous ? "payment_pending" : "accepted");
+    assert.equal(repaired.paymentSettlement?.toString() ?? null, previous?.id ?? null);
+
+    const record = await request(app).post("/api/settlements/settle").set("Authorization", `Bearer ${tokenA}`)
+      .set("Idempotency-Key", key).send(requestBody).expect(previous ? 200 : 201);
+    if (previous) assert.equal(record.body._id, previous.id);
+    assert.equal(await Settlement.countDocuments({ group: group.id }), 1);
+    await request(app).post("/api/settlements/confirm").set("Authorization", `Bearer ${tokenB}`)
+      .send({ groupId: group.id, settlementId: record.body._id }).expect(200);
+    assert.equal((await SettlementSchedule.findById(schedule.id)).status, "completed");
+  }
+});
+
+test("an expired transfer is credited in full after the original expense changes", async () => {
+  const reviewGroup = await Group.create({
+    name: "Changed balance after expiry",
+    members: [{ user: userA._id }, { user: userB._id }],
+    createdBy: userA._id,
+  });
+  const reviewGroupId = reviewGroup.id;
+  const expense = await Expense.create({
+    group: reviewGroup._id, description: "Shared bill", amount: 200, paidBy: userB._id,
+    splits: [{ user: userA._id, amount: 100 }, { user: userB._id, amount: 100 }],
+  });
+  const auth = token => ({ Authorization: `Bearer ${token}` });
+  const original = await request(app).post("/api/settlements/settle").set(auth(tokenA))
+    .send({ groupId: reviewGroupId, toUserId: userB.id, amount: 100, upiReference: "TEST-ORIGINAL-123" });
+  assert.equal(original.status, 201, JSON.stringify(original.body));
+  const settlementId = original.body._id;
+  await Settlement.collection.updateOne({ _id: new mongoose.Types.ObjectId(settlementId) }, {
+    $set: { createdAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000) },
+  });
+  const simplify = token => request(app).get(`/api/settlements/simplify/${reviewGroupId}?breakdown=1`).set(auth(token));
+
+  const expired = await simplify(tokenB);
+  assert.equal(expired.status, 200, JSON.stringify(expired.body));
+  assert.equal(expired.body.expiredAttempts[0]._id, settlementId);
+  const edit = await request(app).put(`/api/expenses/${expense.id}`).set(auth(tokenB))
+    .send({ description: "Corrected shared bill", amount: 120, splitType: "equal" });
+  assert.equal(edit.status, 200, JSON.stringify(edit.body));
+  assert.equal((await simplify(tokenB)).body.balanceBreakdown.confirmedPaise, 6000);
+  const confirm = (token, id = settlementId) => request(app).post("/api/settlements/confirm")
+    .set(auth(token)).send({ groupId: reviewGroupId, settlementId: id, reviewExpired: true });
+  assert.equal((await confirm(tokenA)).status, 404);
+  for (let i = 0; i < 2; i++) {
+    const receipt = await confirm(tokenB);
+    assert.equal(receipt.status, 200, JSON.stringify(receipt.body));
+    assert.equal(receipt.body._id, settlementId);
+    assert.equal(receipt.body.amount, 100);
+  }
+
+  const expectedBalances = new Map([[userA.id, 4000], [userB.id, -4000]]);
+  for (const [token, viewer] of [[tokenA, userA], [tokenB, userB]]) {
+    const result = await simplify(token);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(result.body.expiredAttempts.length, 0);
+    assert.equal(result.body.balanceBreakdown.confirmedPaise, expectedBalances.get(viewer.id));
+    assert.deepEqual(result.body.transactions.map(({ from, to, amount }) => [from._id, to._id, amount]),
+      [[userB.id, userA.id, 40]]);
+    const statement = await request(app).get(`/api/groups/${reviewGroupId}/statement`).set(auth(token));
+    assert.equal(statement.status, 200, JSON.stringify(statement.body));
+    assert.deepEqual(statement.body.payments.map(({ id, amount }) => [id, amount]), [[settlementId, 100]]);
+    assert.equal(statement.body.balances.find(member => member.id === viewer.id).paise, expectedBalances.get(viewer.id));
+  }
+  assert.equal(await ActivityLog.countDocuments({ group: reviewGroup._id, type: "settlement_confirmed" }), 1);
+
+  const duplicate = await Settlement.create({
+    group: reviewGroup._id, from: userA._id, to: userB._id, amount: 100,
+    status: "expired", upiReference: "test-original-123",
+  });
+  const duplicateReceipt = await confirm(tokenB, duplicate.id);
+  assert.equal(duplicateReceipt.status, 409, JSON.stringify(duplicateReceipt.body));
+  assert.match(duplicateReceipt.body.message, /already confirmed/i);
+  assert.equal(await Settlement.countDocuments({ group: reviewGroup._id, status: "confirmed" }), 1);
+});
+
+test("the recipient can review and confirm an expired transfer without recording it twice", async () => {
   const expiryGroup = await Group.create({
     name: `Expired confirmation test ${Date.now()}`,
     members: [{ user: userA._id }, { user: userB._id }],
@@ -1143,6 +1193,10 @@ test("an overdue settlement is expired before the receiver can confirm it", asyn
   let payment;
   let schedule;
   try {
+    await Expense.create({
+      group: expiryGroup._id, description: "Original shared expense", amount: 50, paidBy: userB._id,
+      splits: [{ user: userA._id, amount: 25 }, { user: userB._id, amount: 25 }],
+    });
     payment = await Settlement.create({
       group: expiryGroup._id,
       from: userA._id,
@@ -1176,9 +1230,36 @@ test("an overdue settlement is expired before the receiver can confirm it", asyn
     const storedPayment = await Settlement.findById(payment._id).lean();
     const storedSchedule = await SettlementSchedule.findById(schedule._id).lean();
     assert.equal(storedPayment.status, "expired");
-    assert.equal(storedSchedule.status, "accepted");
+    assert.equal(storedSchedule.status, "payment_pending");
     assert.equal(storedSchedule.active, true);
-    assert.equal(storedSchedule.paymentSettlement, null);
+    assert.equal(String(storedSchedule.paymentSettlement), payment.id);
+
+    const another = await request(app).post("/api/settlements/settle")
+      .set("Authorization", `Bearer ${tokenA}`).send({ groupId: expiryGroupId, toUserId: userB.id, amount: 25 });
+    assert.equal(another.status, 409);
+    const review = () => request(app).post("/api/settlements/confirm").set("Authorization", `Bearer ${tokenB}`)
+      .send({ groupId: expiryGroupId, settlementId: payment.id, reviewExpired: true });
+    for (let i = 0; i < 2; i++) {
+      const result = await review();
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.equal(result.body._id, payment.id);
+    }
+    assert.equal(await Settlement.countDocuments({ group: expiryGroup._id, status: "confirmed" }), 1);
+    assert.equal((await SettlementSchedule.findById(schedule.id)).status, "completed");
+
+    const superseded = await Settlement.create({
+      group: expiryGroup._id, from: userA._id, to: userB._id, amount: 5, status: "expired",
+      createdAt: new Date(Date.now() - 9 * 24 * 60 * 60 * 1000),
+    });
+    await Expense.create({
+      group: expiryGroup._id, description: "Unrelated new debt", amount: 100, paidBy: userB._id,
+      splits: [{ user: userA._id, amount: 50 }, { user: userB._id, amount: 50 }],
+    });
+    const obsolete = await request(app).post("/api/settlements/confirm")
+      .set("Authorization", `Bearer ${tokenB}`)
+      .send({ groupId: expiryGroupId, settlementId: superseded.id, reviewExpired: true });
+    assert.equal(obsolete.status, 409);
+    assert.equal((await Settlement.findById(superseded.id)).status, "expired");
   } finally {
     await Promise.all([
       Settlement.deleteMany({ group: expiryGroup._id }),
@@ -1195,80 +1276,6 @@ const addDaysDateOnly = (dateOnly, days) => {
   date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString().slice(0, 10);
 };
-
-const addMonthsDateOnly = (dateOnly, months) => {
-  const [year, month, day] = dateOnly.split("-").map(Number);
-  const target = new Date(Date.UTC(year, month - 1 + months, 1));
-  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
-  target.setUTCDate(Math.min(day, lastDay));
-  return target.toISOString().slice(0, 10);
-};
-
-test("schedule creation defaults to 15 days and limits selected dates to three calendar months", async () => {
-  const policyGroup = await Group.create({
-    name: `Schedule date policy ${Date.now()}`,
-    members: [{ user: userA._id }, { user: userB._id }],
-    createdBy: userA._id,
-  });
-  try {
-    await Expense.create({
-      description: "Date policy debt",
-      amount: 1000,
-      paidBy: userB._id,
-      group: policyGroup._id,
-      splits: [{ user: userA._id, amount: 500 }, { user: userB._id, amount: 500 }],
-    });
-    const today = new Date().toISOString().slice(0, 10);
-    const payload = {
-      groupId: policyGroup._id.toString(),
-      toUserId: userB._id.toString(),
-      amount: 100,
-      timeZone: "UTC",
-    };
-
-    const defaultSchedule = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .send(payload);
-    assert.equal(defaultSchedule.status, 201, JSON.stringify(defaultSchedule.body));
-    assert.equal(defaultSchedule.body.isDefaultDueDate, true);
-    assert.equal(defaultSchedule.body.timeZone, "UTC");
-    assert.equal(defaultSchedule.body.dueDate.slice(0, 10), addDaysDateOnly(today, 15));
-
-    const cancelDefault = await request(app)
-      .post(`/api/settlements/schedule/${defaultSchedule.body._id}/cancel`)
-      .set("Authorization", `Bearer ${tokenA}`);
-    assert.equal(cancelDefault.status, 200, JSON.stringify(cancelDefault.body));
-
-    const maxDate = addMonthsDateOnly(today, 3);
-    const maxAllowed = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .send({ ...payload, dueDate: maxDate });
-    assert.equal(maxAllowed.status, 201, JSON.stringify(maxAllowed.body));
-    assert.equal(maxAllowed.body.dueDate.slice(0, 10), maxDate);
-
-    await request(app)
-      .post(`/api/settlements/schedule/${maxAllowed.body._id}/cancel`)
-      .set("Authorization", `Bearer ${tokenA}`);
-
-    const outsideWindow = await request(app)
-      .post("/api/settlements/schedule")
-      .set("Authorization", `Bearer ${tokenA}`)
-      .send({ ...payload, dueDate: addDaysDateOnly(maxDate, 1) });
-    assert.equal(outsideWindow.status, 400);
-    assert.match(outsideWindow.body.message, /three calendar months/i);
-  } finally {
-    await Promise.all([
-      Settlement.deleteMany({ group: policyGroup._id }),
-      SettlementSchedule.deleteMany({ group: policyGroup._id }),
-      Expense.deleteMany({ group: policyGroup._id }),
-      ActivityLog.deleteMany({ group: policyGroup._id }),
-      Notification.deleteMany({ group: policyGroup._id }),
-      Group.deleteOne({ _id: policyGroup._id }),
-    ]);
-  }
-});
 
 test("overdue reminder day counts follow the schedule timezone at UTC date boundaries", async () => {
   const timezoneGroup = await Group.create({

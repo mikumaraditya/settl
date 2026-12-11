@@ -11,7 +11,7 @@ const notificationSchema = new mongoose.Schema(
     type: {
       type: String,
       required: true,
-      enum: ["settlement_schedule_reminder", "settlement_schedule_overdue"],
+      enum: ["payment", "confirmed", "settlement_schedule_reminder", "settlement_schedule_overdue"],
     },
     title: { type: String, required: true, trim: true, maxlength: 160 },
     body: { type: String, required: true, trim: true, maxlength: 400 },
@@ -25,12 +25,12 @@ const notificationSchema = new mongoose.Schema(
     schedule: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "SettlementSchedule",
-      required: true,
+      required() { return this.type?.startsWith("settlement_schedule_"); },
     },
     reminderStage: {
       type: String,
       enum: ["day_before", "due_today", "overdue"],
-      required: true,
+      required() { return this.type?.startsWith("settlement_schedule_"); },
     },
     dedupeKey: { type: String, required: true },
     readAt: { type: Date, default: null },
@@ -42,6 +42,7 @@ const notificationSchema = new mongoose.Schema(
 // Makes reminder creation idempotent even when multiple backend instances scan
 // the same schedule at the same time.
 notificationSchema.index({ user: 1, dedupeKey: 1 }, { unique: true });
-notificationSchema.index({ user: 1, createdAt: -1 });
+notificationSchema.index({ user: 1, createdAt: -1, _id: -1 });
+notificationSchema.index({ group: 1, user: 1 });
 
 export default mongoose.model("Notification", notificationSchema);

@@ -5,12 +5,12 @@ const defaultBackendUrl = typeof window !== "undefined"
   : "http://localhost:5000";
 
 export const API_BASE_URL = import.meta.env.VITE_API_URL || defaultBackendUrl;
-export const SOCKET_URL = import.meta.env.VITE_API_URL || defaultBackendUrl;
+export const SOCKET_URL = import.meta.env.VITE_DEPLOYMENT_BACKEND_URL || API_BASE_URL;
 
 // In production, send API requests through the app's own origin. This
 // keeps the httpOnly session cookie first-party in browsers that restrict
 // cross-site cookies. Development can still use the configured backend URL.
-const apiBaseURL = import.meta.env.PROD
+const apiBaseURL = import.meta.env.PROD || import.meta.env.VITE_DEPLOYMENT_BACKEND_URL
   ? "/api"
   : import.meta.env.VITE_API_URL
     ? `${API_BASE_URL}/api`
@@ -19,6 +19,13 @@ const apiBaseURL = import.meta.env.PROD
 const instance = axios.create({
   baseURL: apiBaseURL,
   withCredentials: true,
+});
+
+instance.interceptors.request.use(config => {
+  if (!["get", "head", "options"].includes(config.method)) {
+    config.headers.set("X-Settl-Request", "1");
+  }
+  return config;
 });
 
 // global response interceptor to handle expired sessions and 401 Unauthorized errors
@@ -30,7 +37,7 @@ instance.interceptors.response.use(
     if (status === 401) {
       const requestUrl = error.config?.url || "";
       // Exclude login and register routes from redirection/eviction to let them handle validation normally
-      const isAuthRoute = requestUrl.includes("/auth/login") || requestUrl.includes("/auth/register") || requestUrl.includes("/auth/me");
+      const isAuthRoute = ["/auth/login", "/auth/register", "/auth/me", "/auth/socket-ticket"].includes(requestUrl);
 
       if (!isAuthRoute) {
         // Evict invalid session metadata from store

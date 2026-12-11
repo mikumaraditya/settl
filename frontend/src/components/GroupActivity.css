@@ -1,0 +1,113 @@
+.ledger-activity {
+  --activity-marker-size: 2rem;
+  container: ledger-activity / inline-size;
+}
+
+.ledger-activity-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: .65rem;
+  padding-bottom: .85rem;
+  border-bottom: 1px solid var(--ledger-border);
+}
+.ledger-activity-header p {
+  margin-top: .2rem;
+  color: var(--ledger-muted);
+  font-size: .825rem;
+  line-height: 1.4;
+}
+.ledger-activity-loading, .ledger-activity-notice { padding-block: .75rem; }
+
+.ledger-activity-day { margin-top: .95rem; }
+.ledger-activity-day h3 {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  margin-bottom: .6rem;
+  color: var(--ledger-muted);
+  font-size: .75rem;
+  font-weight: 750;
+}
+.ledger-activity-day h3::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--ledger-border);
+}
+
+.ledger-activity-stream { display: grid; gap: .55rem; margin: 0; padding: 0; list-style: none; }
+.ledger-activity-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--activity-marker-size) minmax(0, 1fr);
+  align-items: start;
+  gap: .55rem;
+}
+.ledger-activity-row:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  inset-block: 1rem -.95rem;
+  inset-inline-start: calc(var(--activity-marker-size) / 2 - .5px);
+  border-inline-start: 1px solid var(--ledger-border);
+}
+.ledger-activity-marker {
+  display: inline-grid;
+  place-items: center;
+  position: relative;
+  width: var(--activity-marker-size);
+  height: var(--activity-marker-size);
+  border-radius: .65rem;
+  color: var(--ledger-muted);
+  background: var(--ledger-wash);
+  border: 1px solid var(--ledger-border);
+}
+.ledger-activity-row > .ledger-activity-marker { margin-top: .35rem; }
+.ledger-activity-marker .ledger-icon { font-size: 1.05rem; }
+.ledger-activity-marker[data-tone="payment"] {
+  color: var(--ledger-accent);
+  background: color-mix(in srgb, var(--ledger-accent) 12%, var(--ledger-panel));
+}
+.ledger-activity-marker[data-tone="expense"] { color: #285d7a; background: #e7f0fa; }
+.dark .ledger-activity-marker[data-tone="expense"] { color: var(--ledger-ink); background: var(--ledger-wash); }
+.ledger-activity-marker[data-tone="closed"] {
+  color: var(--ledger-danger);
+  background: color-mix(in srgb, var(--ledger-danger) 9%, var(--ledger-panel));
+}
+
+.ledger-activity-entry {
+  display: grid;
+  gap: .35rem .75rem;
+  min-width: 0;
+  padding: .6rem .7rem;
+  border: 1px solid var(--ledger-border);
+  border-radius: .75rem;
+  background: var(--ledger-wash);
+  overflow-wrap: anywhere;
+}
+.ledger-activity-copy { display: grid; gap: .25rem; min-width: 0; }
+.ledger-activity-copy strong { font-size: .875rem; font-weight: 700; line-height: 1.4; }
+.ledger-activity-copy time { color: var(--ledger-muted); font-size: .75rem; }
+.ledger-activity-changes {
+  display: grid;
+  gap: .1rem;
+  margin: .15rem 0;
+  padding-inline-start: .55rem;
+  border-inline-start: 2px solid var(--ledger-border);
+  color: var(--ledger-muted);
+  font-size: .8rem;
+  list-style: none;
+}
+.ledger-activity-amount {
+  justify-self: start;
+  align-self: start;
+  color: var(--ledger-ink);
+  font-size: .875rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+@container ledger-activity (min-width: 24rem) {
+  .ledger-activity-row { gap: .75rem; }
+  .ledger-activity-entry { grid-template-columns: minmax(0, 1fr) fit-content(35%); padding: .7rem .8rem; }
+  .ledger-activity-amount { justify-self: end; text-align: end; }
+}

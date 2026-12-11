@@ -59,8 +59,8 @@ export async function reserveGroupMutation(groupId, userId) {
         membershipMutationExpiresAt: null,
       },
     },
-    { new: true },
-  );
+    { returnDocument: "after" },
+  ).select("+privateUntilVerified");
 
   return group ? { group, token } : null;
 }

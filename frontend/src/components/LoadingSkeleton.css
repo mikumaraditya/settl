@@ -1,0 +1,46 @@
+.loading-shimmer {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  max-inline-size: 100%;
+  border-radius: .45rem;
+  background: var(--shimmer-base, #e1ece5);
+}
+.dark .loading-shimmer { background: var(--shimmer-base, #334b43); }
+.loading-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, var(--shimmer-glint, rgb(255 255 255 / .65)), transparent);
+  transform: translateX(-100%);
+  animation: loading-sweep 1.4s ease-in-out infinite;
+}
+.dark .loading-shimmer::after { background: linear-gradient(90deg, transparent, var(--shimmer-glint, rgb(162 234 205 / .17)), transparent); }
+.loading-on-accent { --shimmer-base: rgb(225 255 241 / .18); --shimmer-glint: rgb(225 255 241 / .28); }
+.loading-title { inline-size: min(17rem, 75%); block-size: 1.7rem; }
+.loading-line { inline-size: min(100%, 16rem); block-size: .75rem; }
+.loading-short { inline-size: min(60%, 9rem); }
+.loading-amount { inline-size: min(16vw, 3.5rem); block-size: .95rem; }
+.loading-tile { inline-size: 2.4rem; block-size: 2.4rem; border-radius: .75rem; }
+.loading-lines, .loading-screen-header { display: grid; gap: .6rem; }
+.loading-rows { display: grid; gap: .7rem; }
+.loading-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: clamp(.45rem, 2vw, .8rem);
+  min-block-size: 3.35rem;
+  padding-block: .35rem;
+}
+.loading-screen-body {
+  width: min(100%, 66rem);
+  margin-inline: auto;
+  padding: clamp(1.2rem, 5vw, 3rem) clamp(.85rem, 4vw, 2rem);
+}
+.loading-screen-header, .loading-panel { padding: clamp(.9rem, 3vw, 1.35rem); }
+.loading-screen-header { border-radius: 1.25rem; background: var(--surface); border: 1px solid var(--app-border); }
+.loading-screen-grid { display: grid; gap: .9rem; margin-top: .9rem; }
+@media (min-width: 48rem) { .loading-screen-grid { grid-template-columns: 1fr 1fr; } }
+
+@keyframes loading-sweep { to { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) { .loading-shimmer::after { animation: none; } }

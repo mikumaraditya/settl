@@ -1,129 +1,91 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { useAuth } from '../context/AuthContext'
 import axios from '../api/axios'
-import UpiConfirmModal from '../components/UpiConfirmModal'
-import ErrorToast from '../components/ErrorToast'
-import AuthShell from '../components/AuthShell'
+import AuthEntryLayout from '../components/AuthEntryLayout'
+import GoogleLoginButton from '../components/GoogleLoginButton'
+import { useAuth } from '../context/AuthContext'
+import { newPasswordError, passwordHint } from '../utils/password'
 
 export default function Register() {
-  const navigate = useNavigate()
-  const { login, user } = useAuth()
-  const [form, setForm] = useState({ name: '', email: '', password: '', upiId: '' })
-  const [error, setError] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
-  const [showConfirmModal, setShowConfirmModal] = useState(false)
-  const [showPassword, setShowPassword] = useState(false)
+  const [requested, setRequested] = useState(false)
+  const [existing, setExisting] = useState(false)
+  const [error, setError] = useState('')
+  const { login } = useAuth()
+  const navigate = useNavigate()
 
-  useEffect(() => {
-    if (user) navigate('/dashboard', { replace: true })
-  }, [user, navigate])
-
-  const validatePassword = (pass) => {
-    if (pass.length < 8) return false
-    return /[A-Z]/.test(pass) && /[a-z]/.test(pass) && /[0-9]/.test(pass) && /[!@#$%^&*(),.?":{}|<>]/.test(pass)
-  }
-
-  const validateUpi = (upi) => /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/.test(upi)
-
-  const handleSubmit = (event) => {
+  async function submit(event) {
     event.preventDefault()
-    if (!form.name.trim()) {
-      setError('Enter your full name to continue.')
-      return
-    }
-    if (!validatePassword(form.password)) {
-      setError('Use 8+ characters with uppercase, lowercase, a number and a symbol.')
-      return
-    }
-    if (!validateUpi(form.upiId.trim())) {
-      setError('Enter a valid UPI ID, e.g. name@oksbi or name@paytm.')
-      return
-    }
-    setError('')
-    setShowConfirmModal(true)
-  }
-
-  const handleConfirmRegister = async () => {
-    setShowConfirmModal(false)
+    if (loading) return
+    const invalid = newPasswordError(password)
+    if (invalid) return setError(invalid)
     setLoading(true)
     setError('')
     try {
-      const { data } = await axios.post('/auth/register', { ...form, name: form.name.trim(), email: form.email.trim(), upiId: form.upiId.trim() })
+      const { data } = await axios.post('/auth/register', { email, password, mode: 'password' })
       login(data)
-      navigate('/dashboard')
+      navigate('/dashboard', { replace: true })
     } catch (err) {
-      setError(err.response?.data?.message || 'Registration failed. Please try again.')
+      setExisting(err.response?.data?.code === 'ACCOUNT_EXISTS')
+      setError(err.response?.data?.message || 'Could not start account setup. Please try again.')
     } finally {
       setLoading(false)
     }
   }
 
-  if (user) return null
+  async function sendSetupLink() {
+    setLoading(true)
+    setError('')
+    try {
+      await axios.post('/auth/register', { email })
+      setRequested(true)
+    } catch (err) {
+      setError(err.response?.data?.message || 'Could not send the setup link.')
+    } finally {
+      setLoading(false)
+    }
+  }
 
   return (
-    <>
-      <AuthShell
-        variant="signup"
-        eyebrow="Create your workspace"
-        title="Make shared spending simpler"
-        description="Create your Settl account. Add your details once, then start organising expenses with your groups."
-        footer={<>Already have an account? <Link to="/login">Sign in</Link></>}
-      >
-        <form onSubmit={handleSubmit} className="auth-form">
-          <div className="auth-field">
-            <label htmlFor="name">Full name</label>
-            <div className="auth-input-wrap">
-              <span className="material-symbols-outlined">person</span>
-              <input id="name" type="text" autoComplete="name" placeholder="Your full name" value={form.name} onChange={event => setForm(previous => ({ ...previous, name: event.target.value }))} required maxLength={80}/>
-            </div>
-          </div>
-
-          <div className="auth-field">
-            <label htmlFor="email">Email address</label>
-            <div className="auth-input-wrap">
-              <span className="material-symbols-outlined">mail</span>
-              <input id="email" type="email" autoComplete="email" placeholder="you@example.com" value={form.email} onChange={event => setForm(previous => ({ ...previous, email: event.target.value }))} required/>
-            </div>
-          </div>
-
-          <div className="auth-field">
-            <label htmlFor="password">Create password</label>
-            <div className="auth-input-wrap">
-              <span className="material-symbols-outlined">lock</span>
-              <input id="password" type={showPassword ? 'text' : 'password'} autoComplete="new-password" placeholder="Create a strong password" value={form.password} onChange={event => setForm(previous => ({ ...previous, password: event.target.value }))} required/>
-              <button type="button" className="auth-input-action" onClick={() => setShowPassword(value => !value)} aria-label={showPassword ? 'Hide password' : 'Show password'}>
-                <span className="material-symbols-outlined">{showPassword ? 'visibility_off' : 'visibility'}</span>
-              </button>
-            </div>
-            <p className="auth-field-hint">At least 8 characters, uppercase and lowercase letters, a number and a symbol.</p>
-          </div>
-
-          <div className="auth-field">
-            <label htmlFor="upiId">Your UPI ID</label>
-            <div className="auth-input-wrap">
-              <span className="material-symbols-outlined">account_balance_wallet</span>
-              <input id="upiId" type="text" autoComplete="off" placeholder="yourname@oksbi" value={form.upiId} onChange={event => setForm(previous => ({ ...previous, upiId: event.target.value }))} required/>
-            </div>
-            <p className="auth-field-hint">Used when group members need to pay you directly. You will confirm it before the account is created.</p>
-          </div>
-
-          <button type="submit" disabled={loading} className="auth-submit">
-            {loading ? <><span className="material-symbols-outlined animate-spin">progress_activity</span> Creating account…</> : <>Continue <span className="material-symbols-outlined">arrow_forward</span></>}
-          </button>
-        </form>
-        <div className="auth-security-note">
-          <span className="material-symbols-outlined">shield_lock</span>
-          Settl never asks for your UPI PIN, banking password or card credentials.
+    <AuthEntryLayout title={requested ? 'Look for your setup link' : 'Create your account'}
+      description={requested ? 'If setup is incomplete, look for a link from Settl to verify your email and finish setting up the account.' : 'Create a password and start exploring Settl.'}
+      footer={<>Already have an account? <Link to="/login">Sign in</Link></>}>
+      {requested ? (
+        <div className="auth-state-panel" role="status">
+          <p>If you don’t see the email, check Spam or request another link after a minute.</p>
+          <button type="button" className="auth-secondary-action" onClick={() => setRequested(false)}>Request another link</button>
         </div>
-        {error && <ErrorToast key={error} message={error} onClose={() => setError('')} />}
-      </AuthShell>
-      <UpiConfirmModal
-        open={showConfirmModal}
-        upiId={form.upiId.trim()}
-        onConfirm={handleConfirmRegister}
-        onCancel={() => setShowConfirmModal(false)}
-      />
-    </>
+      ) : (
+        <>
+          <GoogleLoginButton onLoginSuccess={data => {
+            if (data.linkRequired) {
+              setError('Sign in to your existing Settl account first, then link Google in Profile.')
+              return
+            }
+            login(data)
+            navigate('/dashboard', { replace: true })
+          }} />
+          <div className="login-divider">or create an account with email</div>
+          <form onSubmit={submit} className="login-form" aria-busy={loading}>
+            <div className="login-field">
+              <label htmlFor="signup-email">Email address</label>
+              <input id="signup-email" type="email" autoComplete="username" required maxLength={254}
+                value={email} onChange={event => { setEmail(event.target.value); setExisting(false); setError('') }} />
+            </div>
+            <div className="login-field">
+              <label htmlFor="signup-password">Password</label>
+              <input id="signup-password" type="password" autoComplete="new-password" minLength={8} required
+                aria-describedby="signup-password-hint" value={password} onChange={event => setPassword(event.target.value)} />
+              <small id="signup-password-hint">{passwordHint}</small>
+            </div>
+            {error && <p className="login-error" role="alert">{error}</p>}
+            <button type="submit" disabled={loading} className="login-submit">{loading ? 'Working…' : 'Create account'}</button>
+            {existing && <button type="button" className="auth-secondary-action" disabled={loading} onClick={sendSetupLink}>Send account setup link</button>}
+          </form>
+        </>
+      )}
+    </AuthEntryLayout>
   )
 }

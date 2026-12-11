@@ -7,20 +7,35 @@ import Group from '../models/Group.js';
 import User from '../models/User.js';
 import Expense from '../models/Expense.js';
 import Settlement from '../models/Settlement.js';
+import PreparedUpiTransfer from '../models/PreparedUpiTransfer.js';
 import ActivityLog from '../models/ActivityLog.js';
 import Message from '../models/Message.js';
 import SettlementSchedule from '../models/SettlementSchedule.js';
 import protect from '../middleware/auth.js';
-import requireVerified from '../middleware/requireVerified.js';
-import { clearInsightCaches, recordTrustScoreSnapshot, recordTrustScoreSnapshots } from './insights.js';
-import { getIO } from '../socket.js';
-import simplifyDebts from '../utils/debtSimplify.js';
+import requireVerified, { canExploreGroup, verificationRequired } from '../middleware/requireVerified.js';
+import { getIO, revokeGroupMemberAccess } from '../socket.js';
+import { clearGroupAlerts } from '../services/notifications.js';
+import { archiveGroupUpiCredits } from '../services/upiCredits.js';
+import { participantId, splitUnconfirmedPayments } from '../utils/expiredPayments.js';
+import simplifyDebts, { computeBalances, getPaymentTransactions } from '../utils/debtSimplify.js';
 
 const router = express.Router();
 
-const notifyGroupMembersChanged = (groupId, removedUserId = null) => {
+function hasUnresolvedPreparedTransfer(prepared, settlements) {
+  const recorded = new Set(settlements.filter(payment => payment.idempotencyKey)
+    .map(payment => `${payment.from}:${payment.idempotencyKey}`));
+  return prepared.some(transfer => !recorded.has(`${transfer.payer}:${transfer.intentKey}`));
+}
+
+const notifyGroupMembersChanged = (groupId, removedUserId = null, addedUserId = null) => {
   try {
-    getIO().to(groupId.toString()).emit("group_members_updated", {
+    const rooms = [String(groupId)];
+    if (removedUserId) {
+      revokeGroupMemberAccess(groupId, removedUserId);
+      rooms.push(`user:${removedUserId}`);
+    }
+    if (addedUserId) rooms.push(`user:${addedUserId}`);
+    getIO().to(rooms).emit("group_members_updated", {
       groupId: groupId.toString(),
       removedUserId: removedUserId ? String(removedUserId) : null,
     });
@@ -37,7 +52,17 @@ const notifyGroupDeleted = (groupId) => {
   }
 };
 
-router.use(protect, requireVerified);
+router.use(protect);
+
+const groupOwner = group => group.owner ?? group.createdBy;
+const memberFields = "name email upiId isEmailVerified";
+const groupAdminPopulation = [
+  { path: "members.user", select: memberFields },
+  { path: "pendingInvitations.user", select: "name email" },
+];
+const matchGroupOwner = group => group.owner
+  ? { owner: group.owner }
+  : { owner: null, createdBy: group.createdBy };
 
 const groupCreateLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
@@ -102,8 +127,8 @@ export const acquireMembershipMutation = async (groupId) => {
         mutationExpiresAt: null,
       },
     },
-    { new: true },
-  );
+    { returnDocument: "after" },
+  ).select("+pendingInvitations");
 
   return group ? { group, token } : null;
 };
@@ -125,6 +150,41 @@ export const releaseMembershipMutation = async (groupId, token) => {
     },
   );
 };
+
+export async function activateVerifiedGroupInvitations(userId) {
+  try {
+    const groupIds = await Group.distinct("_id", { "pendingInvitations.user": userId, isDeleting: { $ne: true } });
+    if (!groupIds.length) return;
+    const user = await User.findOne({ _id: userId, isEmailVerified: true }).select("name email").lean();
+    if (!user) return;
+    for (const groupId of groupIds) {
+      const reservation = await acquireMembershipMutation(groupId);
+      if (!reservation) continue;
+      try {
+        const { group, token } = reservation;
+        const invite = group.pendingInvitations?.find(item => String(item.user) === String(userId));
+        if (!invite) continue;
+        const isMember = group.members.some(member => String(member.user) === String(userId));
+        const promoted = await Group.updateOne({
+          _id: groupId, isDeleting: { $ne: true }, membershipMutationId: token,
+          "pendingInvitations.user": userId,
+        }, {
+          $pull: { pendingInvitations: { user: userId } },
+          ...(!isMember && { $push: { members: { user: userId, role: "member" } }, $unset: { privateUntilVerified: 1 } }),
+        });
+        if (promoted.modifiedCount && !isMember) {
+          void recordMemberAdded(groupId, invite.invitedBy, user);
+          notifyGroupMembersChanged(groupId, null, userId);
+        }
+      } finally {
+        await releaseMembershipMutation(groupId, reservation.token);
+      }
+    }
+  } catch (error) {
+    // The invitation stays queued if verification finishes during a group write or outage.
+    console.error("Could not activate pending group invitations:", error.message);
+  }
+}
 
 const membershipMutationConflict = async (groupId) => {
   const current = await Group.findById(groupId).select("isDeleting membershipMutation membershipMutationExpiresAt activeMutations mutationExpiresAt");
@@ -174,8 +234,9 @@ const prepareGroupCreateRequest = async (req, res, next) => {
       const existing = await Group.findOne({
         createdBy: req.user.id,
         idempotencyKey,
-      });
+      }).select("+privateUntilVerified");
       if (existing) {
+        if (!canExploreGroup(req, existing)) return res.status(403).json(verificationRequired);
         if (existing.idempotencyHash !== idempotencyHash) {
           return res.status(409).json({
             code: "IDEMPOTENCY_KEY_REUSED",
@@ -203,6 +264,7 @@ router.post("/", prepareGroupCreateRequest, async (req, res) => {
         name,
         description,
         createdBy: req.user.id,
+        privateUntilVerified: !req.sessionAccount.isEmailVerified,
         members: [{ user: req.user.id, role: "admin" }],
         ...(idempotencyKey ? { idempotencyKey, idempotencyHash } : {}),
       });
@@ -213,8 +275,9 @@ router.post("/", prepareGroupCreateRequest, async (req, res) => {
         const existing = await Group.findOne({
           createdBy: req.user.id,
           idempotencyKey,
-        });
+        }).select("+privateUntilVerified");
         if (existing) {
+          if (!canExploreGroup(req, existing)) return res.status(403).json(verificationRequired);
           if (existing.idempotencyHash !== idempotencyHash) {
             return res.status(409).json({
               code: "IDEMPOTENCY_KEY_REUSED",
@@ -226,8 +289,6 @@ router.post("/", prepareGroupCreateRequest, async (req, res) => {
       }
       throw createError;
     }
-
-    clearInsightCaches([req.user.id]);
 
     ActivityLog.create({
       group: group._id,
@@ -247,13 +308,20 @@ router.post("/", prepareGroupCreateRequest, async (req, res) => {
 });
 
 // GET ALL GROUPS FOR LOGGED IN USER
-router.get("/", protect, async (req, res) => {
+router.get("/", async (req, res) => {
   try {
+    if (req.sessionAccount.isEmailVerified) await activateVerifiedGroupInvitations(req.user.id);
     const groups = await Group.find({
       "members.user": req.user.id,
-    }).populate("members.user", "name email upiId");
+      ...(!req.sessionAccount.isEmailVerified && { privateUntilVerified: true, members: { $size: 1 } }),
+      $or: [
+        { isDeleting: { $ne: true } },
+        { owner: req.user.id },
+        { owner: null, createdBy: req.user.id },
+      ],
+    }).select("+privateUntilVerified").populate("members.user", memberFields);
 
-    res.json(groups);
+    res.json(groups.filter(group => canExploreGroup(req, group)));
   } catch (error) {
     console.error("Error fetching groups:", error);
     res.status(500).json({ message: "Internal server error" });
@@ -261,35 +329,181 @@ router.get("/", protect, async (req, res) => {
 });
 
 // GET SINGLE GROUP
-router.get("/:id", protect, async (req, res) => {
+router.get("/:id", async (req, res) => {
   try {
-    const group = await Group.findById(req.params.id).populate(
-      "members.user",
-      "name email upiId",
-    );
+    const group = await Group.findById(req.params.id).select("+pendingInvitations +privateUntilVerified").populate("members.user", memberFields);
 
-    if (!group) {
+    if (group?.isDeleting && String(groupOwner(group)) === req.user.id) {
+      return res.status(409).set("Cache-Control", "no-store").json({
+        code: "GROUP_DELETION_PENDING", name: group.name,
+        message: "This group is still being deleted. Resume deletion to finish.",
+      });
+    }
+    if (!group || group.isDeleting) {
       return res.status(404).json({ message: "Group not found" });
     }
 
-    const isMember = group.members.some(
+    const membership = group.members.find(
       (member) => member.user?._id?.toString() === req.user.id,
     );
-    if (!isMember) {
+    if (!membership) {
       return res.status(403).json({ message: "You are not a member of this group" });
     }
+    if (!canExploreGroup(req, group)) return res.status(403).json(verificationRequired);
 
-    res.json(group);
+    if (membership.role === "admin") {
+      await group.populate("pendingInvitations.user", "name email");
+      return res.json(group);
+    }
+    const response = group.toObject();
+    delete response.pendingInvitations;
+    res.json(response);
   } catch (error) {
     console.error("Error fetching single group:", error);
     res.status(500).json({ message: "Internal server error" });
   }
 });
 
+router.get("/:id/statement", async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) return res.status(400).json({ message: "Invalid group ID" });
+    const group = await Group.findById(id).select("name members isDeleting owner createdBy +privateUntilVerified").lean();
+    if (!group) return res.status(404).json({ message: "Group not found" });
+    const memberIds = new Set(group.members.filter(member => member.user).map(member => String(member.user)));
+    if (!memberIds.has(req.user.id)) {
+      return res.status(403).json({ message: "Only group members can view this statement" });
+    }
+    if (!canExploreGroup(req, group)) return res.status(403).json(verificationRequired);
+    if (group.isDeleting) return res.status(409).json({ message: "The statement is unavailable while this group is being deleted." });
+
+    const [expenses, allPayments] = await Promise.all([
+      Expense.find({ group: id }).select("description amount paidBy splits createdAt").sort({ createdAt: -1, _id: -1 }).lean(),
+      Settlement.find({ group: id })
+        .select("amount from to status createdAt updatedAt").sort({ updatedAt: -1, _id: -1 }).lean(),
+    ]);
+    const payments = allPayments.filter(payment => !payment.status || payment.status === "confirmed");
+    const { pending: pendingPayments, expired: expiredPayments } = splitUnconfirmedPayments(allPayments);
+    const heldPayments = [...pendingPayments, ...expiredPayments];
+    const balances = computeBalances(expenses, payments);
+    const { payableTransactions } = getPaymentTransactions(expenses, payments, heldPayments);
+    const available = {};
+    for (const { from, to, amount } of payableTransactions) {
+      const paise = Math.round(amount * 100);
+      available[from] = (available[from] || 0) - paise;
+      available[to] = (available[to] || 0) + paise;
+    }
+    const userIds = new Set([...memberIds, ...Object.keys(balances)]);
+    for (const { from, to } of heldPayments) {
+      userIds.add(String(from));
+      userIds.add(String(to));
+    }
+    const people = await User.find({ _id: { $in: [...userIds] } }).select("name").lean();
+    if (!await Group.exists({ _id: id, isDeleting: { $ne: true }, "members.user": req.user.id })) {
+      return res.status(409).json({ message: "The statement is unavailable because the group changed." });
+    }
+    const names = new Map(people.map(person => [String(person._id), person.name]));
+    const name = userId => names.get(String(userId)) || "Former member";
+
+    const paymentRow = (payment, date) => ({
+      id: payment._id, amount: payment.amount, from: name(payment.from),
+      to: name(payment.to), fromId: payment.from, toId: payment.to, date,
+    });
+    res.set("Cache-Control", "private, no-store");
+    return res.json({
+      groupName: group.name,
+      expenses: expenses.map(expense => ({
+        id: expense._id, description: expense.description, amount: expense.amount,
+        payer: name(expense.paidBy), payerId: expense.paidBy, date: expense.createdAt,
+      })),
+      payments: payments.map(payment => paymentRow(payment, payment.updatedAt || payment.createdAt)),
+      pendingPayments: pendingPayments.map(payment => paymentRow(payment, payment.createdAt)),
+      expiredPayments: expiredPayments.map(payment => paymentRow(payment, payment.createdAt)),
+      balances: [...userIds].filter(userId => memberIds.has(userId) || balances[userId]).map(userId => ({
+        id: userId, name: name(userId), paise: balances[userId] || 0, availablePaise: available[userId] || 0,
+      })),
+    });
+  } catch (error) {
+    console.error("Error fetching group statement:", error);
+    return res.status(500).json({ message: "Could not load the group statement" });
+  }
+});
+
+function recordMemberAdded(group, actor, user) {
+  return ActivityLog.create({
+    group, actor, type: "member_added",
+    meta: { memberName: user.name, memberEmail: user.email },
+  }).catch(error => console.error("Could not record member-added activity:", error));
+}
+
+async function addGroupMember({ group, token }, requesterId, email) {
+  const requester = group.members.find(member => member.user.toString() === requesterId);
+  if (!requester || requester.role !== "admin") {
+    return { status: 403, body: { message: "Only group admins can add members" } };
+  }
+
+  const userToAdd = await User.findOne({ email }).select("name email isEmailVerified").lean();
+  if (!userToAdd) {
+    return { status: 404, body: { message: "No Settl account was found with that email. Ask them to register first." } };
+  }
+
+  if (group.members.some(member => member.user.toString() === userToAdd._id.toString())) {
+    return { status: 409, body: { message: "This person is already a member of the group" } };
+  }
+
+  const needsVerification = userToAdd.isEmailVerified !== true;
+  if (needsVerification && group.pendingInvitations?.some(invite => String(invite.user) === String(userToAdd._id))) {
+    return { status: 202, body: await group.populate(groupAdminPopulation), pendingUserId: userToAdd._id };
+  }
+
+  // The membership lock serializes group edits; the query also checks the
+  // target is not already present so duplicate requests cannot add twice.
+  const updated = await Group.findOneAndUpdate(
+    {
+      _id: group._id,
+      isDeleting: { $ne: true },
+      membershipMutation: true,
+      membershipMutationId: token,
+      "members.user": { $ne: userToAdd._id },
+      members: {
+        $elemMatch: { user: requesterId, role: "admin" },
+      },
+    },
+    needsVerification
+      ? { $push: { pendingInvitations: { user: userToAdd._id, invitedBy: requesterId } } }
+      : {
+        $push: { members: { user: userToAdd._id, role: "member" } },
+        $pull: { pendingInvitations: { user: userToAdd._id } },
+        $unset: { privateUntilVerified: 1 },
+      },
+    { returnDocument: "after" },
+  ).select("+pendingInvitations").populate(groupAdminPopulation);
+
+  if (!updated) {
+    const latest = await Group.findById(group._id);
+    if (!latest) {
+      return { status: 404, body: { message: "Group not found" } };
+    }
+    if (latest.isDeleting) {
+      return { status: 409, body: { message: "This group is being deleted and can no longer accept members" } };
+    }
+    if (latest.members.some(member => member.user.toString() === userToAdd._id.toString())) {
+      return { status: 409, body: { message: "This person is already a member of the group" } };
+    }
+    return { status: 403, body: { message: "Your admin permission changed. Refresh the group and try again." } };
+  }
+
+  if (needsVerification) {
+    notifyGroupMembersChanged(group._id);
+    return { status: 202, body: updated, pendingUserId: userToAdd._id };
+  }
+  void recordMemberAdded(group._id, requesterId, userToAdd);
+  notifyGroupMembersChanged(group._id, null, userToAdd._id);
+  return { status: 201, body: updated };
+}
+
 // ADD MEMBER TO GROUP (admin only)
-router.post("/:id/members", async (req, res) => {
-  let reservedGroupId = null;
-  let reservedMembershipLease = null;
+router.post("/:id/members", requireVerified, async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ message: "Invalid group id" });
@@ -313,93 +527,78 @@ router.post("/:id/members", async (req, res) => {
       const conflict = await membershipMutationConflict(req.params.id);
       return res.status(conflict.status).json({ message: conflict.message });
     }
-    const { group, token } = reservation;
-    reservedGroupId = group._id;
-    reservedMembershipLease = token;
-
-    const requester = group.members.find(member => member.user.toString() === req.user.id);
-    if (!requester || requester.role !== "admin") {
-      return res.status(403).json({ message: "Only group admins can add members" });
-    }
-
-    const userToAdd = await User.findOne({ email });
-    if (!userToAdd) {
-      return res.status(404).json({ message: "No Settl account was found with that email. Ask them to register first." });
-    }
-
-    if (group.members.some(member => member.user.toString() === userToAdd._id.toString())) {
-      return res.status(409).json({ message: "This person is already a member of the group" });
-    }
-
-    // The membership lock serializes group edits; the query also checks the
-    // target is not already present so duplicate requests cannot add twice.
-    const updated = await Group.findOneAndUpdate(
-      {
-        _id: group._id,
-        isDeleting: { $ne: true },
-        membershipMutation: true,
-        membershipMutationId: reservedMembershipLease,
-        "members.user": { $ne: userToAdd._id },
-        members: {
-          $elemMatch: { user: req.user.id, role: "admin" },
-        },
-      },
-      {
-        $push: { members: { user: userToAdd._id, role: "member" } },
-      },
-      { new: true },
-    ).populate("members.user", "name email upiId");
-
-    if (!updated) {
-      const latest = await Group.findById(group._id);
-      if (!latest) {
-        return res.status(404).json({ message: "Group not found" });
-      }
-      if (latest.isDeleting) {
-        return res.status(409).json({ message: "This group is being deleted and can no longer accept members" });
-      }
-      if (latest.members.some(member => member.user.toString() === userToAdd._id.toString())) {
-        return res.status(409).json({ message: "This person is already a member of the group" });
-      }
-      return res.status(403).json({ message: "Your admin permission changed. Refresh the group and try again." });
-    }
-
-    clearInsightCaches([userToAdd._id]);
-    await recordTrustScoreSnapshot(userToAdd._id, {
-      eventId: `member_added:${group._id}:${userToAdd._id}`,
-      reason: `You joined the group "${group.name}"`,
-    }).catch((scoreError) => console.warn("New-member Trust Score update failed:", scoreError));
-
-    ActivityLog.create({
-      group: group._id,
-      actor: req.user.id,
-      type: "member_added",
-      meta: { memberName: userToAdd.name, memberEmail: userToAdd.email },
-    }).catch(error => console.error("Could not record member-added activity:", error));
-    notifyGroupMembersChanged(group._id);
-
+    let result;
     try {
-      await releaseMembershipMutation(reservedGroupId, reservedMembershipLease);
-    } catch (releaseError) {
-      console.error("Could not release group membership lock before response:", releaseError);
+      result = await addGroupMember(reservation, req.user.id, email);
+    } finally {
+      await releaseMembershipMutation(reservation.group._id, reservation.token);
     }
-    reservedGroupId = null;
-    reservedMembershipLease = null;
-    return res.status(201).json(updated);
+    if (result.pendingUserId) void activateVerifiedGroupInvitations(result.pendingUserId);
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error("Error adding member to group:", error);
     if (error.name === "CastError" || error.name === "ValidationError") {
       return res.status(400).json({ message: "Please check the member details and try again" });
     }
     return res.status(500).json({ message: "We could not add this member. Please try again." });
-  } finally {
-    if (reservedGroupId) {
-      try {
-        await releaseMembershipMutation(reservedGroupId, reservedMembershipLease);
-      } catch (releaseError) {
-        console.error("Could not release group membership lock:", releaseError);
-      }
+  }
+});
+
+router.patch("/:id/ownership", requireVerified, async (req, res) => {
+  const { id } = req.params;
+  const { memberId } = req.body || {};
+  if (!mongoose.isObjectIdOrHexString(id) || typeof memberId !== "string" || !mongoose.isObjectIdOrHexString(memberId)) {
+    return res.status(400).json({ message: "Choose a valid group member." });
+  }
+  const nextOwnerId = memberId.toLowerCase();
+  try {
+    const reservation = await acquireMembershipMutation(id);
+    if (!reservation) {
+      const conflict = await membershipMutationConflict(id);
+      return res.status(conflict.status).json({ message: conflict.message });
     }
+    const { group, token } = reservation;
+    let updated;
+    let nextOwner;
+    try {
+      const owner = group.members.find(member => String(member.user) === req.user.id);
+      if (String(groupOwner(group)) !== req.user.id || owner?.role !== "admin") {
+        return res.status(403).json({ message: "Only the group owner can transfer ownership." });
+      }
+      if (nextOwnerId === req.user.id || !group.members.some(member => String(member.user) === nextOwnerId)) {
+        return res.status(400).json({ message: "Choose another current group member." });
+      }
+      nextOwner = await User.findOne({ _id: nextOwnerId, isEmailVerified: true }).select("name").lean();
+      if (!nextOwner) {
+        return res.status(409).json({ message: "This member must verify their email before taking ownership." });
+      }
+      updated = await Group.findOneAndUpdate({
+        _id: group._id, ...matchGroupOwner(group), membershipMutation: true, membershipMutationId: token,
+      }, {
+        $set: {
+          owner: nextOwner._id, "members.$[former].role": "member", "members.$[next].role": "admin",
+          membershipMutation: false, membershipMutationId: null, membershipMutationExpiresAt: null,
+        },
+      }, {
+        returnDocument: "after",
+        arrayFilters: [{ "former.user": owner.user }, { "next.user": nextOwner._id }],
+      });
+    } finally {
+      if (!updated) await releaseMembershipMutation(group._id, token);
+    }
+    if (!updated) {
+      return res.status(409).json({ message: "Group ownership changed. Refresh the group and try again." });
+    }
+    await ActivityLog.create({
+      group: group._id, actor: req.user.id, type: "ownership_transferred",
+      meta: { newOwnerId: nextOwner._id, newOwnerName: nextOwner.name },
+    }).catch(error => console.error("Could not record ownership transfer:", error.message));
+    notifyGroupMembersChanged(group._id);
+    await updated.populate("members.user", memberFields);
+    return res.json(updated);
+  } catch (error) {
+    console.error("Could not transfer group ownership:", error.message);
+    return res.status(500).json({ message: "Could not transfer ownership. Refresh the group and try again." });
   }
 });
 
@@ -407,7 +606,7 @@ router.post("/:id/members", async (req, res) => {
 // - Admins can remove another member.
 // - Any member can leave voluntarily.
 // - The target must have no unpaid balance or unresolved payment activity.
-router.delete("/:id/members/:userId", async (req, res) => {
+router.delete("/:id/members/:userId", requireVerified, async (req, res) => {
   let reservedGroupId = null;
   let reservedMembershipLease = null;
   try {
@@ -437,6 +636,20 @@ router.delete("/:id/members/:userId", async (req, res) => {
     }
 
     const targetMember = group.members.find(member => member.user.toString() === targetId);
+    if (req.query.pending === "1") {
+      if (targetMember || !group.pendingInvitations?.some(invite => String(invite.user) === targetId)) {
+        return res.status(409).json({ message: "This invitation is no longer pending. Refresh the group to see its status." });
+      }
+      const updated = await Group.findOneAndUpdate({
+        _id: group._id, membershipMutationId: reservedMembershipLease, isDeleting: { $ne: true },
+      }, { $pull: { pendingInvitations: { user: targetId } } }, { returnDocument: "after" })
+        .select("+pendingInvitations").populate(groupAdminPopulation);
+      if (!updated) return res.status(409).json({ message: "Group membership changed. Refresh and try again." });
+      await releaseMembershipMutation(reservedGroupId, reservedMembershipLease);
+      reservedGroupId = null;
+      notifyGroupMembersChanged(group._id);
+      return res.json(updated);
+    }
     if (!targetMember) {
       return res.status(404).json({ message: "Member not found in group" });
     }
@@ -450,24 +663,41 @@ router.delete("/:id/members/:userId", async (req, res) => {
       });
     }
 
-    const [expenses, settlements, pendingSettlement, activeSchedule] = await Promise.all([
+    const [expenses, settlements, activeSchedule, preparedTransfers] = await Promise.all([
       Expense.find({ group: group._id })
         .populate("paidBy", "name")
         .populate("splits.user", "name"),
-      Settlement.find({ group: group._id }),
-      Settlement.exists({
-        group: group._id,
-        status: "pending",
-        $or: [{ from: targetId }, { to: targetId }],
-      }),
+      Settlement.find({ group: group._id }).lean(),
       SettlementSchedule.exists({
         group: group._id,
         active: true,
         $or: [{ from: targetId }, { to: targetId }],
       }),
+      PreparedUpiTransfer.find({
+        group: group._id, $or: [{ payer: targetId }, { recipient: targetId }],
+      }).select("payer intentKey").lean(),
     ]);
 
-    if (pendingSettlement) {
+    const { pending, expired } = splitUnconfirmedPayments(settlements);
+    const involvesTarget = payment => participantId(payment.from) === targetId || participantId(payment.to) === targetId;
+    if (hasUnresolvedPreparedTransfer(preparedTransfers, settlements)) {
+      await releaseMembershipMutation(reservedGroupId, reservedMembershipLease);
+      reservedGroupId = null;
+      return res.status(409).json({
+        code: "PREPARED_UPI_UNRESOLVED",
+        message: "A prepared UPI transfer involves this member. The payer must record it in Settle Up or discard it if unpaid before the member can leave.",
+      });
+    }
+    if (expired.some(involvesTarget)) {
+      await releaseMembershipMutation(reservedGroupId, reservedMembershipLease);
+      reservedGroupId = null;
+      return res.status(409).json({
+        message: isSelf
+          ? "You have an expired transfer to review in Settle Up before leaving."
+          : "This member has an expired transfer to review in Settle Up before removal.",
+      });
+    }
+    if (pending.some(involvesTarget)) {
       return res.status(409).json({
         message: isSelf
           ? "You have a payment awaiting confirmation. Finish or cancel it before leaving."
@@ -499,16 +729,16 @@ router.delete("/:id/members/:userId", async (req, res) => {
       });
     }
 
-    // Group deletion is restricted to createdBy. If the creator leaves or
+    // Group deletion is restricted to the owner. If the owner leaves or
     // is removed from a legacy/multi-admin group, transfer ownership in the
     // same atomic membership update so the remaining group is still manageable.
-    const creatorIsLeaving = group.createdBy.toString() === targetId;
-    const successorAdmin = creatorIsLeaving
+    const ownerIsLeaving = String(groupOwner(group)) === targetId;
+    const successorAdmin = ownerIsLeaving
       ? group.members.find(member => member.user.toString() !== targetId && member.role === "admin")
       : null;
-    if (creatorIsLeaving && !successorAdmin) {
+    if (ownerIsLeaving && !successorAdmin) {
       return res.status(409).json({
-        message: "Assign another admin before the group creator can leave or be removed.",
+        message: "Assign another admin before the group owner can leave or be removed.",
       });
     }
 
@@ -526,20 +756,18 @@ router.delete("/:id/members/:userId", async (req, res) => {
         $elemMatch: { user: req.user.id, role: "admin" },
       };
     }
-    if (creatorIsLeaving) {
-      updateQuery.createdBy = group.createdBy;
-    }
+    if (ownerIsLeaving) Object.assign(updateQuery, matchGroupOwner(group));
 
     const membershipUpdate = { $pull: { members: { user: targetId } } };
     if (successorAdmin) {
-      membershipUpdate.$set = { createdBy: successorAdmin.user };
+      membershipUpdate.$set = { owner: successorAdmin.user };
     }
 
     const updated = await Group.findOneAndUpdate(
       updateQuery,
       membershipUpdate,
-      { new: true },
-    ).populate("members.user", "name email upiId");
+      { returnDocument: "after" },
+    );
 
     if (!updated) {
       return res.status(409).json({
@@ -547,13 +775,10 @@ router.delete("/:id/members/:userId", async (req, res) => {
       });
     }
 
-    clearInsightCaches([targetId]);
-    await recordTrustScoreSnapshot(targetId, {
-      eventId: `member_removed:${group._id}:${targetId}:${updated.updatedAt?.getTime?.() || Date.now()}`,
-      reason: `You left the group "${group.name}"`,
-    }).catch((scoreError) => console.warn("Membership-change Trust Score update failed:", scoreError));
-
     notifyGroupMembersChanged(group._id, targetId);
+    await clearGroupAlerts(group._id, targetId).catch(error => {
+      console.error("Could not clear alerts for former group member:", error.message);
+    });
 
     if (isSelf) {
       ActivityLog.create({
@@ -591,6 +816,7 @@ router.delete("/:id/members/:userId", async (req, res) => {
     }
     reservedGroupId = null;
     reservedMembershipLease = null;
+    await updated.populate("members.user", memberFields);
     return res.json(updated);
   } catch (error) {
     console.error("Error removing member from group:", error);
@@ -652,13 +878,19 @@ router.delete("/:id", async (req, res) => {
       return res.status(400).json({ message: "Invalid group id" });
     }
 
-    const existingGroup = await Group.findById(req.params.id);
+    const existingGroup = await Group.findById(req.params.id).select("+privateUntilVerified");
     if (!existingGroup) {
       return res.status(404).json({ message: "Group not found" });
     }
 
-    if (existingGroup.createdBy.toString() !== req.user.id) {
-      return res.status(403).json({ message: "Only the group creator can delete it" });
+    if (String(groupOwner(existingGroup)) !== req.user.id) {
+      return res.status(403).json({ message: "Only the group owner can delete it" });
+    }
+    if (!canExploreGroup(req, existingGroup)) return res.status(403).json(verificationRequired);
+
+    const resume = req.query.resume === "1";
+    if (resume && !existingGroup.isDeleting) {
+      return res.status(409).json({ code: "DELETION_NOT_PENDING", message: "This group no longer has a deletion to resume." });
     }
 
     // Acquire the deletion reservation BEFORE reading balances or payment state.
@@ -671,7 +903,9 @@ router.delete("/:id", async (req, res) => {
     const lock = await Group.findOneAndUpdate(
       {
         _id: existingGroup._id,
-        createdBy: req.user.id,
+        ...matchGroupOwner(existingGroup),
+        ...(resume && { isDeleting: true }),
+        chatWriteLeases: { $not: { $elemMatch: { expiresAt: { $gt: now } } } },
         $and: [
           {
             $or: [
@@ -728,7 +962,7 @@ router.delete("/:id", async (req, res) => {
           membershipMutationExpiresAt: null,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
 
     if (!lock) {
@@ -744,24 +978,30 @@ router.delete("/:id", async (req, res) => {
     if (!cleanupStarted) {
       // The group is now frozen. Read the current financial state under the
       // reservation, not from the stale snapshot used to start the request.
-      const [expenses, settlements, activeSchedule, pendingSettlement] = await Promise.all([
+      const [expenses, settlements, activeSchedule, preparedTransfers] = await Promise.all([
         Expense.find({ group: lock._id })
           .populate("paidBy", "name")
           .populate("splits.user", "name"),
-        Settlement.find({ group: lock._id }),
+        Settlement.find({ group: lock._id }).lean(),
         SettlementSchedule.exists({ group: lock._id, active: true }),
-        Settlement.exists({ group: lock._id, status: "pending" }),
+        PreparedUpiTransfer.find({ group: lock._id }).select("payer intentKey").lean(),
       ]);
 
       const confirmedSettlements = settlements.filter(
         settlement => !settlement.status || settlement.status === "confirmed",
       );
       const pendingTransactions = simplifyDebts(expenses, confirmedSettlements);
+      const { pending, expired } = splitUnconfirmedPayments(settlements);
 
       let blocker = null;
-      if (pendingTransactions.length > 0) {
+      const preparedTransferBlocked = hasUnresolvedPreparedTransfer(preparedTransfers, settlements);
+      if (preparedTransferBlocked) {
+        blocker = "A prepared UPI transfer is unresolved. Ask the payer to record it in Settle Up or discard it if unpaid before deleting this group.";
+      } else if (expired.length) {
+        blocker = "Review the expired transfers in Settle Up before deleting this group.";
+      } else if (pendingTransactions.length > 0) {
         blocker = "This group still has unpaid balances. Settle all dues before deleting it.";
-      } else if (pendingSettlement) {
+      } else if (pending.length) {
         blocker = "A payment is still awaiting confirmation. Finish or cancel it before deleting this group.";
       } else if (activeSchedule) {
         blocker = "This group has an active payment schedule. Complete or cancel it before deleting the group.";
@@ -769,7 +1009,10 @@ router.delete("/:id", async (req, res) => {
 
       if (blocker) {
         await releaseDeletionReservation({ keepGroupLocked: false });
-        return res.status(409).json({ message: blocker });
+        return res.status(409).json({
+          ...(preparedTransferBlocked && { code: "PREPARED_UPI_UNRESOLVED" }),
+          message: blocker,
+        });
       }
 
       // Persist the transition to destructive cleanup using the owner token.
@@ -777,7 +1020,7 @@ router.delete("/:id", async (req, res) => {
       const markedForCleanup = await Group.updateOne(
         {
           _id: lock._id,
-          createdBy: req.user.id,
+          ...matchGroupOwner(lock),
           isDeleting: true,
           deletionMutationId: token,
           deletionCleanupStarted: { $ne: true },
@@ -792,19 +1035,30 @@ router.delete("/:id", async (req, res) => {
       cleanupStarted = true;
     }
 
+    try {
+      getIO().to(String(lock._id)).emit("group_deletion_started", { groupId: String(lock._id) });
+    } catch (error) {
+      console.warn("Could not broadcast group deletion start:", error.message);
+    }
+
     // Each operation is idempotent. Once cleanup has started, a failure keeps
     // the group closed to new writes so the creator can safely retry it.
-    await Promise.all([
+    await archiveGroupUpiCredits(lock._id);
+    const cleanup = await Promise.allSettled([
       Expense.deleteMany({ group: lock._id }),
       Settlement.deleteMany({ group: lock._id }),
       SettlementSchedule.deleteMany({ group: lock._id }),
       ActivityLog.deleteMany({ group: lock._id }),
       Message.deleteMany({ group: lock._id }),
+      PreparedUpiTransfer.deleteMany({ group: lock._id }),
+      clearGroupAlerts(lock._id),
     ]);
+    const failedCleanup = cleanup.find(result => result.status === "rejected");
+    if (failedCleanup) throw failedCleanup.reason;
 
     const deleted = await Group.deleteOne({
       _id: lock._id,
-      createdBy: req.user.id,
+      ...matchGroupOwner(lock),
       isDeleting: true,
       deletionMutationId: token,
       deletionCleanupStarted: true,
@@ -819,13 +1073,6 @@ router.delete("/:id", async (req, res) => {
     notifyGroupDeleted(lock._id);
     deletionMutationId = null;
     lockedGroupId = null;
-    const affectedUsers = lock.members.map((member) => member.user);
-    clearInsightCaches(affectedUsers);
-    await recordTrustScoreSnapshots(
-      affectedUsers,
-      `group_deleted:${lock._id}`,
-      `The group "${lock.name}" was deleted`
-    ).catch((scoreError) => console.warn("Group-deletion Trust Score update failed:", scoreError));
     return res.json({ message: "Group deleted" });
   } catch (error) {
     console.error("Error deleting group:", error);
@@ -839,6 +1086,7 @@ router.delete("/:id", async (req, res) => {
       }
     }
     return res.status(500).json({
+      ...(cleanupStarted && { code: "GROUP_DELETION_PENDING" }),
       message: cleanupStarted
         ? "We could not finish deleting this group. Your group is locked against new writes; retry the deletion to finish cleanup."
         : "We could not verify that this group is safe to delete. The group remains available; please try again.",

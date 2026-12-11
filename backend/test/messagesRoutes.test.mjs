@@ -10,7 +10,7 @@ import app from "../src/app.js";
 import Group from "../src/models/Group.js";
 import Message from "../src/models/Message.js";
 import User from "../src/models/User.js";
-import { getTestDbConfig } from "./testDbHelper.mjs";
+import { connectTestDatabase, disconnectTestDatabase } from "./testDbHelper.mjs";
 
 describe("Group message routes", () => {
   let owner;
@@ -40,8 +40,8 @@ describe("Group message routes", () => {
   };
 
   before(async () => {
-    const { testUri } = getTestDbConfig();
-    await mongoose.connect(testUri);
+    await connectTestDatabase();
+    await Message.createIndexes();
     process.env.JWT_SECRET ||= "settl-message-routes-test-secret";
 
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -96,7 +96,7 @@ describe("Group message routes", () => {
       ]);
     }
     if (userIds.length) await User.deleteMany({ _id: { $in: userIds } });
-    await mongoose.disconnect();
+    await disconnectTestDatabase();
   });
 
   it("requires an authenticated, verified account", async () => {
@@ -145,6 +145,56 @@ describe("Group message routes", () => {
     assert.equal(response.body[1].sender.name, owner.name);
   });
 
+  it("pages older messages with stable ordering and group-scoped cursors", async () => {
+    const group = await makeGroup();
+    const otherGroup = await makeGroup();
+    const stamp = new Date(Date.now() - 10_000);
+    const history = await Message.insertMany(["One", "Two", "Three", "Four", "Five"].map(content => ({
+      group: group.id, sender: owner.id, content, createdAt: stamp,
+    })));
+    const otherMessage = await Message.create({ group: otherGroup.id, sender: member.id, content: "Other group" });
+    const list = (before, token = memberToken) => request(app)
+      .get(`/api/messages/group/${group.id}`)
+      .set("Authorization", `Bearer ${token}`)
+      .query({ paginated: 1, limit: 2, ...(before !== undefined && { before }) });
+    const newest = await list();
+    assert.equal(newest.status, 200);
+    assert.equal(newest.body.nextCursor, history[3].id);
+
+    await Message.create({ group: group.id, sender: member.id, content: "Arrived between page loads" });
+    const middle = await list(newest.body.nextCursor);
+    assert.equal(middle.status, 200);
+    assert.equal(middle.body.nextCursor, history[1].id);
+    const oldest = await list(middle.body.nextCursor);
+    assert.equal(oldest.status, 200);
+    assert.equal(oldest.body.nextCursor, null);
+    assert.deepEqual(
+      [oldest, middle, newest].flatMap(page => page.body.messages.map(message => message._id)),
+      history.map(message => message.id),
+    );
+    assert.equal((await list(otherMessage.id)).status, 404);
+    assert.equal((await list("not-a-cursor")).status, 400);
+    assert.equal((await list(newest.body.nextCursor, outsiderToken)).status, 403);
+
+    const catchUp = (after, token = memberToken) => request(app)
+      .get(`/api/messages/group/${group.id}`)
+      .set("Authorization", `Bearer ${token}`)
+      .query({ after, limit: 2 });
+    const missed = await catchUp(history[0].id);
+    assert.equal(missed.status, 200);
+    assert.deepEqual(missed.body.messages.map(message => message.content), ["Two", "Three"]);
+    const next = await catchUp(missed.body.nextCursor);
+    assert.deepEqual(next.body.messages.map(message => message.content), ["Four", "Five"]);
+    const tail = await catchUp(next.body.nextCursor);
+    assert.deepEqual(tail.body.messages.map(message => message.content), ["Arrived between page loads"]);
+    assert.equal(tail.body.nextCursor, null);
+    const fromEmpty = await catchUp("start");
+    assert.equal(fromEmpty.status, 200);
+    assert.deepEqual(fromEmpty.body.messages.map(message => message.content), ["One", "Two"]);
+    assert.equal((await catchUp(otherMessage.id)).status, 404);
+    assert.equal((await catchUp(history[0].id, outsiderToken)).status, 403);
+  });
+
   it("trims and persists valid messages with the authenticated sender", async () => {
     const group = await makeGroup();
 
@@ -159,6 +209,31 @@ describe("Group message routes", () => {
     assert.equal(await Message.countDocuments({ group: group._id }), 1);
   });
 
+  it("returns the original message when the same send is retried concurrently or later", async () => {
+    const group = await makeGroup();
+    const anotherGroup = await makeGroup();
+    const clientMessageId = "a".repeat(32);
+    const send = ({ token = ownerToken, groupId = group.id, content = "Dinner is at 8", id = clientMessageId } = {}) =>
+      request(app).post("/api/messages").set("Authorization", `Bearer ${token}`)
+        .send({ groupId, content, clientMessageId: id });
+
+    const attempts = await Promise.all([send(), send()]);
+    assert.deepEqual(attempts.map(attempt => attempt.status).sort(), [200, 201]);
+    assert.deepEqual(attempts[0].body, attempts[1].body);
+    const replay = await send({ content: "  Dinner is at 8  " });
+    assert.equal(replay.status, 200);
+    assert.deepEqual(replay.body, attempts[0].body);
+    assert.equal(await Message.countDocuments({ group: group.id }), 1);
+
+    assert.equal((await send({ content: "Changed text" })).status, 409);
+    assert.equal((await send({ token: outsiderToken })).status, 403);
+    assert.equal((await send({ id: "invalid" })).status, 400);
+    assert.equal((await send({ token: memberToken })).status, 201);
+    assert.equal((await send({ groupId: anotherGroup.id })).status, 201);
+    assert.equal((await send({ id: "b".repeat(32) })).status, 201);
+    assert.equal(await Message.countDocuments({ group: group.id }), 3);
+    assert.equal(await Message.countDocuments({ group: anotherGroup.id }), 1);
+  });
 
   it("rejects empty and overlong messages without writing to the database", async () => {
     const group = await makeGroup();

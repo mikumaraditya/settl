@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import axios from '../api/axios'
 import Navbar from '../components/Navbar'
+import { Skeleton } from '../components/LoadingSkeleton'
 import { useAuth } from '../context/AuthContext'
+import './Groups.css'
 
-const money = (value) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 }).format(Math.abs(value || 0))
+const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0, maximumFractionDigits: 2 })
 
 const groupIcon = (name = '') => {
   const value = name.toLowerCase()
@@ -15,72 +17,170 @@ const groupIcon = (name = '') => {
   return 'groups'
 }
 
+function GroupsIcon({ children }) {
+  return <span className="material-symbols-outlined" aria-hidden="true">{children}</span>
+}
+
+function GroupsDialog({ title, onClose, busy = false, children }) {
+  const titleId = useId()
+  const dialogRef = useRef(null)
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    const opener = document.activeElement
+    dialog.showModal()
+    return () => {
+      dialog.close()
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus()
+    }
+  }, [])
+
+  return (
+    <dialog ref={dialogRef} className="groups-dialog" aria-labelledby={titleId} onCancel={event => {
+      event.preventDefault()
+      if (!busy) onClose()
+    }}>
+      <header className="groups-dialog-header">
+        <h2 id={titleId}>{title}</h2>
+        <button type="button" className="groups-close" onClick={onClose} aria-label="Close dialog" disabled={busy}>
+          <GroupsIcon>close</GroupsIcon>
+        </button>
+      </header>
+      {children}
+    </dialog>
+  )
+}
+
+function GroupCard({ group, balance, userId }) {
+  const members = group.members || []
+  const isAdmin = members.some(member => (member.user?._id || member.user) === userId && member.role === 'admin')
+  const visibleMembers = members.filter(member => member.user?.name?.trim()).slice(0, 3)
+  return (
+    <li>
+      <Link className="groups-card" to={`/group/${group._id}`}>
+        <div className="groups-card-header">
+          <span className="groups-tile"><GroupsIcon>{groupIcon(group.name)}</GroupsIcon></span>
+          <div className="groups-card-title">
+            <h2>{group.name}</h2>
+            {isAdmin && <p>Group admin</p>}
+          </div>
+          <GroupsIcon>arrow_outward</GroupsIcon>
+        </div>
+        {group.description && <p className="groups-description">{group.description}</p>}
+        <div className="groups-members">
+          {visibleMembers.length > 0 && (
+            <span className="groups-avatars" aria-hidden="true">
+              {visibleMembers.map(member => <span key={member.user._id}>{Array.from(member.user.name.trim())[0].toUpperCase()}</span>)}
+            </span>
+          )}
+          <span>{members.length} {members.length === 1 ? 'member' : 'members'}</span>
+        </div>
+        <div className="groups-card-footer">
+          {group.isDeleting ? (
+            <p>Deletion pending · Open to resume</p>
+          ) : balance === undefined ? (
+            <div role="status"><span className="sr-only">Checking balance…</span><Skeleton className="loading-line loading-short" /></div>
+          ) : balance === null ? (
+            <p>Balance unavailable</p>
+          ) : balance.pay || balance.receive ? (
+            <dl className="groups-balances">
+              {balance.receive > 0 && <div><dt>To receive</dt><dd>{money.format(balance.receive / 100)}</dd></div>}
+              {balance.pay > 0 && <div><dt>To pay</dt><dd>{money.format(balance.pay / 100)}</dd></div>}
+            </dl>
+          ) : (
+            <p className="groups-settled"><GroupsIcon>check_circle</GroupsIcon> All settled</p>
+          )}
+        </div>
+      </Link>
+    </li>
+  )
+}
+
 export default function Groups() {
   const { user } = useAuth()
+  const userId = user?._id
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const [groups, setGroups] = useState([])
   const [balances, setBalances] = useState({})
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
-  const [showCreate, setShowCreate] = useState(false)
-  const [showJoin, setShowJoin] = useState(false)
+  const [activeDialog, setActiveDialog] = useState(null)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [creating, setCreating] = useState(false)
   const createRequestInFlightRef = useRef(false)
   const createRequestKeysRef = useRef(new Map())
-  const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
+  const [createError, setCreateError] = useState('')
+  const [copyStatus, setCopyStatus] = useState('')
+  const [refresh, setRefresh] = useState(0)
 
-  const loadGroups = useCallback(async () => {
+  const loadGroups = useCallback(async (signal) => {
     setLoading(true)
-    setError('')
+    setLoadError('')
     try {
-      const { data } = await axios.get('/groups')
+      const { data } = await axios.get('/groups', { signal })
+      if (signal.aborted) return
       setGroups(data)
-      const results = await Promise.all(data.map(async group => {
+      setBalances({})
+      setLoading(false)
+      await Promise.all(data.map(async group => {
+        if (group.isDeleting) return
+        let balance = null
         try {
-          const { data: summary } = await axios.get(`/settlements/simplify/${group._id}`)
-          let balance = 0
-          ;(summary.transactions || []).forEach(transaction => {
-            const fromId = transaction.from?._id?.toString?.() || transaction.from?._id
-            const toId = transaction.to?._id?.toString?.() || transaction.to?._id
-            if (fromId === user?._id) balance -= Number(transaction.amount || 0)
-            if (toId === user?._id) balance += Number(transaction.amount || 0)
-          })
-          return [group._id, balance]
+          const { data: summary } = await axios.get(`/settlements/simplify/${group._id}`, { signal })
+          let pay = 0
+          let receive = 0
+          for (const payment of summary.transactions || []) {
+            const amount = Math.round(Number(payment.amount || 0) * 100)
+            if (payment.from?._id === userId) pay += amount
+            if (payment.to?._id === userId) receive += amount
+          }
+          balance = { pay, receive }
         } catch {
           // Do not present a failed balance request as a settled group.
-          return [group._id, null]
         }
+        if (!signal.aborted) setBalances(previous => ({ ...previous, [group._id]: balance }))
       }))
-      setBalances(Object.fromEntries(results))
     } catch (err) {
-      setError(err.response?.data?.message || 'We could not load your groups. Please try again.')
+      if (!signal.aborted) setLoadError(err.response?.data?.message || 'We could not load your groups. Please try again.')
     } finally {
-      setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
-  }, [user?._id])
+  }, [userId])
 
   useEffect(() => {
-    const timer = window.setTimeout(() => loadGroups(), 0)
-    return () => window.clearTimeout(timer)
-  }, [loadGroups])
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => loadGroups(controller.signal), 0)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [loadGroups, refresh])
 
   useEffect(() => {
     if (searchParams.get('create') !== '1') return undefined
     const timer = window.setTimeout(() => {
-      setShowCreate(true)
-      setSearchParams({}, { replace: true })
+      setActiveDialog('create')
+      const next = new URLSearchParams(searchParams)
+      next.delete('create')
+      setSearchParams(next, { replace: true })
     }, 0)
     return () => window.clearTimeout(timer)
   }, [searchParams, setSearchParams])
 
-  const visibleGroups = useMemo(() => {
-    const query = search.trim().toLowerCase()
-    if (!query) return groups
-    return groups.filter(group => `${group.name} ${group.description || ''}`.toLowerCase().includes(query))
-  }, [groups, search])
+  const query = search.trim().toLowerCase()
+  const visibleGroups = query ? groups.filter(group => `${group.name} ${group.description || ''}`.toLowerCase().includes(query)) : groups
+
+  const copyEmail = async () => {
+    try {
+      await navigator.clipboard.writeText(user.email)
+      setCopyStatus('Email copied.')
+    } catch {
+      setCopyStatus('Select and copy the email address above.')
+    }
+  }
 
   const handleCreate = async (event) => {
     event.preventDefault()
@@ -88,16 +188,16 @@ export default function Groups() {
     const cleanName = name.trim()
     const cleanDescription = description.trim()
     if (!cleanName) {
-      setError('Enter a group name before creating the group.')
+      setCreateError('Enter a group name before creating the group.')
       return
     }
     if (cleanName.length > 80 || cleanDescription.length > 280) {
-      setError('Group names can contain up to 80 characters and descriptions up to 280 characters.')
+      setCreateError('Group names can contain up to 80 characters and descriptions up to 280 characters.')
       return
     }
     createRequestInFlightRef.current = true
     setCreating(true)
-    setError('')
+    setCreateError('')
     const intent = JSON.stringify({ name: cleanName, description: cleanDescription })
     let idempotencyKey = createRequestKeysRef.current.get(intent)
     if (!idempotencyKey) {
@@ -111,7 +211,7 @@ export default function Groups() {
         headers: { 'Idempotency-Key': idempotencyKey },
       })
       createRequestKeysRef.current.delete(intent)
-      setShowCreate(false)
+      setActiveDialog(null)
       setName('')
       setDescription('')
       navigate(`/group/${data._id}`)
@@ -121,143 +221,124 @@ export default function Groups() {
       if (err.response?.status && err.response.status < 500) {
         createRequestKeysRef.current.delete(intent)
       }
-      setError(err.response?.data?.message || 'We could not create this group. Check your connection and try again.')
+      setCreateError(err.response?.data?.message || 'We could not create this group. Check your connection and try again.')
     } finally {
       createRequestInFlightRef.current = false
       setCreating(false)
     }
   }
 
-  return (
-    <div className="app-page min-h-screen pt-14 pb-20 md:pt-0 md:pb-0 md:pl-64">
-      <Navbar />
-      <main className="app-main">
-        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-5 mb-8">
-          <div>
-            <p className="app-page-kicker mb-3">Your workspace</p>
-            <h1 className="app-page-title">Groups</h1>
-            <p className="app-page-subtitle">All the people and shared expenses you keep together.</p>
-          </div>
-          <div className="flex flex-col sm:flex-row gap-2">
-            <button onClick={() => setShowJoin(true)} className="app-button-secondary">
-              <span className="material-symbols-outlined text-[17px]">person_add</span> Join a group
-            </button>
-            <button onClick={() => { setError(''); setShowCreate(true) }} className="app-button-primary">
-              <span className="material-symbols-outlined text-[18px]">add</span> Create group
-            </button>
-          </div>
-        </div>
+  const closeDialog = () => setActiveDialog(null)
 
-        <section className="app-card p-4 sm:p-5 mb-7">
-          <div className="flex flex-col sm:flex-row gap-4 sm:items-center">
-            <div className="flex-1 relative">
-              <span className="material-symbols-outlined absolute left-4 top-1/2 -translate-y-1/2 app-muted text-[19px]">search</span>
-              <input value={search} onChange={event => setSearch(event.target.value)} className="app-input pl-11" placeholder="Search groups by name or description" aria-label="Search groups"/>
-            </div>
-            <div className="flex items-center justify-between sm:justify-end gap-2 text-xs app-muted px-1">
-              <span className="font-semibold">{groups.length} {groups.length === 1 ? 'group' : 'groups'}</span>
-              <span className="w-1 h-1 rounded-full bg-[var(--outline)]"/>
-              <span>Personal workspace</span>
-            </div>
+  return (
+    <div className="app-page groups-page min-h-screen pt-14 pb-20 md:pt-0 md:pb-0 md:pl-64">
+      <Navbar />
+
+      <main className="groups-main">
+        <header className="groups-header">
+          <div className="groups-header-copy">
+            <h1>Groups</h1>
+            <p>Open a group to manage its expenses and members.</p>
           </div>
+          <div className="groups-actions">
+            <button type="button" className="groups-button" onClick={() => { setCopyStatus(''); setActiveDialog('join') }}>
+              <GroupsIcon>person_add</GroupsIcon> Join a group
+            </button>
+            <button type="button" className="groups-button groups-button-primary" onClick={() => { setCreateError(''); setActiveDialog('create') }}>
+              <GroupsIcon>add</GroupsIcon> Create group
+            </button>
+          </div>
+        </header>
+
+        <section aria-label="Your groups" aria-busy={loading}>
+          {groups.length > 0 && (
+            <div className="groups-toolbar">
+              <label className="groups-search">
+                <GroupsIcon>search</GroupsIcon>
+                <span className="sr-only">Search groups</span>
+                <input type="search" placeholder="Search by name or description" value={search} onChange={event => setSearch(event.target.value)} />
+              </label>
+              <p className="groups-result-count" role="status">
+                {query ? visibleGroups.length + ' of ' + groups.length : groups.length} {groups.length === 1 ? 'group' : 'groups'}
+              </p>
+            </div>
+          )}
+
+          {loadError && (
+            <div className="groups-load-error" role="alert">
+              <p>{loadError}</p>
+              <button type="button" className="groups-button" onClick={() => setRefresh(previous => previous + 1)}>Retry</button>
+            </div>
+          )}
+
+          {loading ? (
+            <div role="status">
+              <span className="sr-only">Loading groups…</span>
+              <ul className="groups-grid" aria-hidden="true">
+                {[0, 1, 2].map(index => (
+                  <li key={index} className="groups-skeleton">
+                    <Skeleton className="loading-tile" />
+                    <Skeleton className="loading-line" />
+                    <Skeleton className="loading-line loading-short" />
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : visibleGroups.length > 0 ? (
+            <ul className="groups-grid">
+              {visibleGroups.map(group => <GroupCard key={group._id} group={group} balance={balances[group._id]} userId={userId} />)}
+            </ul>
+          ) : !loadError && (
+            <div className="groups-empty">
+              <span className="groups-tile"><GroupsIcon>{query ? 'search_off' : 'groups'}</GroupsIcon></span>
+              <h2>{query ? 'No matching groups' : 'No groups yet'}</h2>
+              <p>{query ? 'Try a different name or description.' : 'Create a group or ask an admin to add you to one.'}</p>
+              {query && <button type="button" className="groups-button" onClick={() => setSearch('')}>Clear search</button>}
+            </div>
+          )}
         </section>
 
-        {error && !showCreate && (
-          <div className="app-card p-4 mb-5 border-rose-200 text-sm text-rose-600 flex items-center justify-between gap-3">
-            {error}
-            <button onClick={loadGroups} className="font-bold underline">Retry</button>
-          </div>
-        )}
-
-        {loading ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {[1,2,3].map(item => <div key={item} className="app-card h-52 animate-pulse bg-[var(--surface-container-low)]"/>)}
-          </div>
-        ) : visibleGroups.length === 0 ? (
-          <div className="app-empty-state px-6 py-16 text-center">
-            <span className="app-icon-tile w-14 h-14 mx-auto rounded-2xl"><span className="material-symbols-outlined text-[26px]">{groups.length ? 'search_off' : 'groups'}</span></span>
-            <h2 className="mt-5 text-lg font-bold">{groups.length ? 'No matching groups' : 'Your first group starts here'}</h2>
-            <p className="app-muted text-sm max-w-md mx-auto mt-2 leading-relaxed">{groups.length ? 'Try another group name or clear your search.' : 'Create a space for your hostel friends, roommates, travel crew or family to share expenses clearly.'}</p>
-            {!groups.length && <button onClick={() => setShowCreate(true)} className="app-button-primary mt-6"><span className="material-symbols-outlined text-[18px]">add</span>Create your first group</button>}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {visibleGroups.map(group => {
-              const balance = balances[group._id]
-              const members = group.members || []
-              return (
-                <Link key={group._id} to={`/group/${group._id}`} className="app-card app-card-hover p-5 sm:p-6 flex flex-col min-h-[224px] group">
-                  <div className="flex items-start justify-between">
-                    <span className="app-icon-tile"><span className="material-symbols-outlined text-[21px]">{groupIcon(group.name)}</span></span>
-                    <span className="text-[10px] font-bold text-[var(--app-muted)] bg-[var(--surface-container-low)] border border-[var(--app-border)] rounded-full px-3 py-1.5">{members.length} members</span>
-                  </div>
-                  <div className="mt-5">
-                    <h2 className="text-[17px] font-bold tracking-tight truncate group-hover:text-[var(--secondary)] transition-colors">{group.name}</h2>
-                    <p className="text-xs app-muted mt-1.5 min-h-8 leading-relaxed line-clamp-2">{group.description || 'Shared expenses and payments in one place.'}</p>
-                  </div>
-                  <div className="mt-auto pt-4 border-t app-divider flex items-end justify-between gap-3">
-                    <div>
-                      <p className="app-stat-label mb-1.5">Your position</p>
-                      <p className={`text-sm font-bold tabular-nums ${balance > 0.005 ? 'app-balance-positive' : balance < -0.005 ? 'app-balance-negative' : ''}`}>
-                        {balance === null
-                          ? 'Balance unavailable'
-                          : balance > 0.005
-                            ? `You receive ${money(balance)}`
-                            : balance < -0.005
-                              ? `You pay ${money(balance)}`
-                              : 'All settled'}
-                      </p>
-                    </div>
-                    <div className="flex -space-x-2 shrink-0">
-                      {members.slice(0,3).map((member, memberIndex) => (
-                        <span key={member.user?._id || memberIndex} title={member.user?.name} className="w-8 h-8 rounded-full border-2 border-[var(--surface)] bg-[var(--app-blue-soft)] text-[var(--secondary)] flex items-center justify-center text-[10px] font-extrabold">
-                          {(member.user?.name || 'M').charAt(0).toUpperCase()}
-                        </span>
-                      ))}
-                      {members.length > 3 && <span className="w-8 h-8 rounded-full border-2 border-[var(--surface)] bg-[var(--surface-container)] flex items-center justify-center text-[9px] font-bold">+{members.length - 3}</span>}
-                    </div>
-                  </div>
-                </Link>
-              )
-            })}
-          </div>
-        )}
-
-        {showCreate && (
-          <div className="fixed inset-0 z-[70] glass-modal flex items-center justify-center p-4" onClick={event => event.target === event.currentTarget && !creating && setShowCreate(false)}>
-            <form onSubmit={handleCreate} className="app-card w-full max-w-lg p-6 sm:p-7 shadow-2xl">
-              <div className="flex items-start justify-between mb-6">
-                <div><p className="app-page-kicker">New workspace</p><h2 className="text-xl font-bold mt-1">Create a group</h2><p className="app-muted text-xs mt-1.5">Give your shared expenses a home.</p></div>
-                <button type="button" onClick={() => !creating && setShowCreate(false)} disabled={creating} className="w-9 h-9 rounded-xl hover:bg-[var(--surface-container-low)] app-muted"><span className="material-symbols-outlined">close</span></button>
+        {activeDialog === 'create' && (
+          <GroupsDialog title="Create a group" busy={creating} onClose={closeDialog}>
+            <form onSubmit={handleCreate} className="groups-form" aria-busy={creating}>
+              <div className="groups-field">
+                <label htmlFor="new-group-name">Group name</label>
+                <input id="new-group-name" autoFocus value={name} onChange={event => { setName(event.target.value); setCreateError('') }}
+                  placeholder="e.g. Weekend trip" required maxLength={80} />
               </div>
-              <label className="app-page-kicker block mb-2">Group name</label>
-              <input autoFocus value={name} onChange={event => { setName(event.target.value); setError('') }} className="app-input mb-4" placeholder="e.g. Hostel Room 204" required maxLength={80}/>
-              <label className="app-page-kicker block mb-2">Description <span className="normal-case tracking-normal font-medium">(optional)</span></label>
-              <input value={description} onChange={event => { setDescription(event.target.value); setError('') }} className="app-input" placeholder="What is this group for?" maxLength={280}/>
-              {error && <p className="text-xs text-rose-500 mt-3">{error}</p>}
-              <div className="flex justify-end gap-2 mt-7">
-                <button type="button" onClick={() => setShowCreate(false)} disabled={creating} className="app-button-secondary">Cancel</button>
-                <button type="submit" disabled={creating || !name.trim()} className="app-button-primary">{creating ? 'Creating…' : 'Create group'}</button>
+              <div className="groups-field">
+                <label htmlFor="new-group-description">Description <span>(optional)</span></label>
+                <textarea id="new-group-description" value={description} onChange={event => { setDescription(event.target.value); setCreateError('') }}
+                  placeholder="What is this group for?" rows={3} maxLength={280} />
+              </div>
+              {createError && <p className="groups-form-error" role="alert">{createError}</p>}
+              <div className="groups-actions groups-dialog-actions">
+                <button type="button" className="groups-button" onClick={closeDialog} disabled={creating}>Cancel</button>
+                <button type="submit" className="groups-button groups-button-primary" disabled={creating || !name.trim()}>
+                  {creating ? 'Creating…' : 'Create group'}
+                </button>
               </div>
             </form>
-          </div>
+          </GroupsDialog>
         )}
 
-        {showJoin && (
-          <div className="fixed inset-0 z-[70] glass-modal flex items-center justify-center p-4" onClick={event => event.target === event.currentTarget && setShowJoin(false)}>
-            <div className="app-card w-full max-w-md p-6 sm:p-7 shadow-2xl">
-              <div className="flex justify-between items-start">
-                <div><p className="app-page-kicker">Join a workspace</p><h2 className="text-xl font-bold mt-1">Get invited to a group</h2></div>
-                <button onClick={() => setShowJoin(false)} className="w-9 h-9 rounded-xl hover:bg-[var(--surface-container-low)] app-muted"><span className="material-symbols-outlined">close</span></button>
+        {activeDialog === 'join' && (
+          <GroupsDialog title="Join a group" onClose={closeDialog}>
+            <div className="groups-form">
+              <p className="groups-join-intro">Ask a group admin to add this email from their group’s Members section.</p>
+              <div className="groups-email">
+                <p>Your Settl email</p>
+                <strong>{user?.email}</strong>
               </div>
-              <div className="app-card p-4 mt-5 bg-[var(--surface-container-low)] shadow-none">
-                <p className="text-xs app-muted mb-1">Your Settl account email</p>
-                <p className="text-sm font-bold break-all">{user?.email}</p>
+              {copyStatus && <p className="groups-join-intro" role="status">{copyStatus}</p>}
+              <div className="groups-actions groups-dialog-actions">
+                <button type="button" className="groups-button" onClick={() => { closeDialog(); setRefresh(previous => previous + 1) }}>Refresh groups</button>
+                <button type="button" className="groups-button groups-button-primary" onClick={copyEmail} disabled={!user?.email}>
+                  <GroupsIcon>content_copy</GroupsIcon> Copy email
+                </button>
               </div>
-              <p className="text-sm leading-relaxed app-muted mt-4">Ask a group admin to add this email from the group's Members section. The group will appear here as soon as the invitation is completed.</p>
-              <button onClick={() => { navigator.clipboard?.writeText(user?.email || '').catch(() => {}); setShowJoin(false) }} className="app-button-primary w-full mt-6"><span className="material-symbols-outlined text-[17px]">content_copy</span>Copy email & close</button>
             </div>
-          </div>
+          </GroupsDialog>
         )}
       </main>
     </div>

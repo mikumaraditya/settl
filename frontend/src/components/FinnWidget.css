@@ -1,0 +1,183 @@
+.finn-workspace {
+  min-width: 0;
+  min-height: 100dvh;
+  padding-bottom: 4rem;
+  background: #f4f7f2;
+}
+
+.dark .finn-workspace { background: #111d1e; }
+
+.finn-widget {
+  --background: #f4f7f2;
+  --surface: #fff;
+  --surface-container-low: #f0f7f1;
+  --on-surface: #172e29;
+  --on-surface-variant: #536862;
+  --app-border: #dbe6dd;
+  --app-accent-soft: #e4f3e9;
+  --secondary: #086a55;
+  --finn-edge: max(1rem, env(safe-area-inset-right));
+  --finn-bottom: calc(.95rem + env(safe-area-inset-bottom));
+  --finn-launcher-size: 3.5rem;
+  --finn-panel-width: 26.5rem;
+}
+
+.dark .finn-widget {
+  --background: #111d1e;
+  --surface: #1a2928;
+  --surface-container-low: #223633;
+  --on-surface: #eff8f1;
+  --on-surface-variant: #b2c5ba;
+  --app-border: #354744;
+  --app-accent-soft: #25443b;
+  --secondary: #a0ebd0;
+}
+
+.finn-launcher {
+  display: grid;
+  position: fixed;
+  right: var(--finn-edge);
+  bottom: var(--finn-bottom);
+  z-index: 45;
+  place-items: center;
+  width: var(--finn-launcher-size);
+  height: var(--finn-launcher-size);
+  border: 1px solid rgb(255 255 255 / .22);
+  border-radius: 50%;
+  background: linear-gradient(150deg, #286858, #123b32);
+  color: #ecfff5;
+  box-shadow: 0 8px 25px rgb(14 53 44 / .28);
+  cursor: pointer;
+  transition: transform .16s ease, box-shadow .16s ease;
+}
+
+.dark .finn-launcher {
+  background: linear-gradient(150deg, #b7e9d3, #84c9b0);
+  color: #123b32;
+  border-color: rgb(255 255 255 / .45);
+}
+
+.finn-launcher:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 9px 28px rgb(14 53 44 / .38);
+}
+
+.finn-launcher:focus-visible, .finn-panel :focus-visible {
+  outline: 2px solid var(--secondary);
+  outline-offset: 2px;
+}
+
+.finn-panel {
+  position: fixed;
+  z-index: 46;
+  inset: auto var(--finn-edge) calc(var(--finn-bottom) + var(--finn-launcher-size) + .65rem) auto;
+  width: min(var(--finn-panel-width), calc(100vw - 2rem));
+  height: min(37.5rem, calc(100dvh - var(--finn-bottom) - var(--finn-launcher-size) - 1.65rem));
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--app-border);
+  border-radius: 1.2rem;
+  background: var(--surface);
+  color: var(--on-surface);
+  box-shadow: 0 18px 65px rgb(7 28 22 / .23);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.finn-panel[open] {
+  display: flex;
+  flex-direction: column;
+  animation: finn-appear .16s ease-out;
+}
+
+@keyframes finn-appear {
+  from { opacity: .65; transform: translateY(.35rem); }
+}
+
+.finn-panel-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .35rem;
+  padding: .72rem .8rem;
+  border-bottom: 1px solid var(--app-border);
+  background: var(--surface-container-low);
+}
+
+.finn-panel-identity, .finn-panel-controls { display: flex; align-items: center; }
+.finn-panel-identity { min-width: 0; gap: .6rem; }
+.finn-panel-identity h2 { font-size: 1.12rem; line-height: 1.2; font-weight: 800; }
+.finn-panel-identity h2:focus { outline: none; }
+.finn-panel-identity p { color: var(--on-surface-variant); font-size: .69rem; line-height: 1.25; }
+.finn-panel-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2.4rem;
+  height: 2.4rem;
+  border-radius: .8rem;
+  background: var(--app-accent-soft);
+  color: var(--secondary);
+}
+.finn-panel-icon svg { width: 1.4rem; height: 1.4rem; }
+
+.finn-panel-controls { flex: none; gap: .12rem; }
+.finn-panel-control {
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.5rem;
+  border: 0;
+  border-radius: .55rem;
+  background: transparent;
+  color: var(--on-surface-variant);
+  cursor: pointer;
+}
+.finn-panel-control:hover { background: var(--app-accent-soft); color: var(--secondary); }
+.finn-panel-control span { font-size: 1.15rem; }
+.finn-panel-loading { padding: 1rem; color: var(--on-surface-variant); }
+.finn-panel::backdrop { background: var(--background); }
+:root:has(.finn-panel:modal) { overflow: hidden; }
+
+.finn-panel:modal {
+  inset: var(--finn-viewport-top, 0px) 0 auto;
+  width: 100%;
+  height: var(--finn-viewport-height, 100dvh);
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  border: 0;
+  border-radius: 0;
+  animation: none;
+}
+
+@media (max-width: 767px) {
+  .finn-workspace .app-mobile-dock {
+    height: calc(68px + env(safe-area-inset-bottom));
+    padding-bottom: env(safe-area-inset-bottom);
+    padding-inline-end: calc(3.75rem + max(.5rem, env(safe-area-inset-right)));
+  }
+  .finn-widget {
+    --finn-launcher-size: 3rem;
+    --finn-edge: max(.5rem, env(safe-area-inset-right));
+    --finn-bottom: calc(10px + env(safe-area-inset-bottom));
+  }
+  .finn-panel-control { width: 2.5rem; height: 2.75rem; }
+  .finn-workspace:has(:is(input, textarea, select):focus) + .finn-widget .finn-launcher { visibility: hidden; }
+}
+
+@media (min-width: 768px) {
+  .finn-workspace { padding: 0 4.65rem 0 0; }
+}
+
+@media (min-width: 1200px) and (min-height: 451px) {
+  .finn-workspace[data-finn-view="compact"] { padding-right: 28.5rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .finn-launcher { transition: none; }
+  .finn-panel[open] { animation: none; }
+}

@@ -1,76 +1,93 @@
-import { useEffect, useRef, useState } from 'react'
-import { useSearchParams, useNavigate, Link } from 'react-router-dom'
+import { useState } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import axios from '../api/axios'
 import { useAuth } from '../context/AuthContext'
-import AuthShell from '../components/AuthShell'
+import AuthEntryLayout from '../components/AuthEntryLayout'
+import LoadingSkeleton from '../components/LoadingSkeleton'
+import { newPasswordError, passwordHint } from '../utils/password'
+import { profileLink, safeReturnTo } from '../utils/profileFlow'
 
 export default function VerifyEmail() {
-  const [searchParams] = useSearchParams()
+  const { hash, search } = useLocation()
+  const token = new URLSearchParams(hash.slice(1)).get('token') || new URLSearchParams(search).get('token') || ''
+  const { isAuthLoading } = useAuth()
+  if (isAuthLoading) return <LoadingSkeleton />
+  return <AccountSetup key={token} token={token} />
+}
+
+function AccountSetup({ token }) {
   const navigate = useNavigate()
-  const { markEmailVerified, login, user } = useAuth()
-  const token = searchParams.get('token')
-  const [status, setStatus] = useState(() => token ? 'verifying' : 'error')
-  const [errorMsg, setErrorMsg] = useState(() => token ? '' : 'No verification token was found in this link.')
-  const called = useRef(false)
+  const { login, user } = useAuth()
+  const [password, setPassword] = useState('')
+  const [confirmation, setConfirmation] = useState('')
+  const [requirePassword, setRequirePassword] = useState(!user || user.isEmailVerified)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [invalidLink, setInvalidLink] = useState(!/^[a-f0-9]{64}$/.test(token))
 
-  useEffect(() => {
-    if (!token || called.current) return
-    called.current = true
-    let redirectTimer
-
-    axios.get(`/auth/verify-email?token=${encodeURIComponent(token)}`)
-      .then(({ data }) => {
-        if (data?.token) login(data)
-        else markEmailVerified()
-        setStatus('success')
-        redirectTimer = window.setTimeout(() => navigate('/dashboard', { replace: true }), 3000)
-      })
-      .catch(err => {
-        setStatus('error')
-        setErrorMsg(err.response?.data?.message || 'Verification failed. The link may have expired.')
-      })
-
-    return () => {
-      if (redirectTimer) window.clearTimeout(redirectTimer)
+  async function submit(event) {
+    event.preventDefault()
+    if (saving) return
+    if (requirePassword) {
+      if (password !== confirmation) return setError('The passwords don’t match.')
+      const validationError = newPasswordError(password)
+      if (validationError) return setError(validationError)
     }
-  }, [token, login, markEmailVerified, navigate])
+    setSaving(true)
+    setError('')
+    try {
+      const { data } = await axios.post('/auth/verify-email', { token, ...(requirePassword && { password }) })
+      let returnTo = ''
+      try {
+        const key = 'settl:verify-return:' + data._id
+        returnTo = safeReturnTo(localStorage.getItem(key))
+        localStorage.removeItem(key)
+        localStorage.removeItem('settl:verify-later:' + data._id)
+        localStorage.setItem('settl:email-verified:' + data._id, String(Date.now()))
+      } catch { /* Storage is optional. */ }
+      login(data)
+      navigate(returnTo || '/dashboard', { replace: true })
+    } catch (err) {
+      const code = err.response?.data?.code
+      if (code === 'VERIFICATION_LINK_INVALID') setInvalidLink(true)
+      else if (code === 'VERIFICATION_SETUP_REQUIRED') setRequirePassword(true)
+      else setError(err.response?.data?.message || 'Could not verify your email. Please try again.')
+    } finally {
+      setSaving(false)
+    }
+  }
 
   return (
-    <AuthShell
-      eyebrow="Account security"
-      title={status === 'success' ? 'Your email is verified' : status === 'error' ? 'We could not verify that link' : 'Confirming your email'}
-      description={status === 'success' ? 'Your Settl account is ready. You can continue to your group workspace.' : status === 'error' ? 'The verification link may be expired or already used. You can return to sign in and request another verification email if needed.' : 'We are checking your secure verification link. This usually takes just a moment.'}
-      footer={status === 'success' ? <>Taking you to your workspace… <Link to="/dashboard">Continue now</Link></> : status === 'error' ? <>Need to try again? <Link to={user ? '/profile' : '/login'}>{user ? 'Return to your profile' : 'Go to sign in'}</Link></> : null}
-    >
-      <div className="auth-state-panel">
-        {status === 'verifying' && (
-          <>
-            <span className="auth-state-icon auth-state-info"><span className="material-symbols-outlined animate-spin">progress_activity</span></span>
-            <h2>Verifying link</h2>
-            <p>Please keep this page open while we confirm your email address.</p>
-            <div className="auth-progress-track"><span /></div>
-          </>
-        )}
-        {status === 'success' && (
-          <>
-            <span className="auth-state-icon auth-state-success"><span className="material-symbols-outlined">check_circle</span></span>
-            <h2>Email verified successfully</h2>
-            <p>Your email address is confirmed. Your account can now use Settl without email-verification restrictions.</p>
-            <Link to="/dashboard" className="auth-submit">Go to dashboard <span className="material-symbols-outlined">arrow_forward</span></Link>
-          </>
-        )}
-        {status === 'error' && (
-          <>
-            <span className="auth-state-icon auth-state-error"><span className="material-symbols-outlined">error</span></span>
-            <h2>Verification unsuccessful</h2>
-            <p className="auth-state-error-copy">{errorMsg}</p>
-            <div className="auth-state-actions">
-              {user && <Link to="/profile" className="auth-submit">Back to profile</Link>}
-              <Link to="/login" className="auth-secondary-action">Back to sign in</Link>
-            </div>
-          </>
-        )}
-      </div>
-    </AuthShell>
+    <AuthEntryLayout title={invalidLink ? 'Request a verification link' : 'Verify your email'}
+      description={invalidLink ? 'Open Profile to request a new link, or sign in to continue.' : requirePassword
+        ? 'Choose a password to confirm this email when opening the link outside your Settl session.'
+        : 'Confirm that this email belongs to you to enable shared groups and account recovery.'}
+      footer={<Link to={user ? '/dashboard' : '/login'}>{user ? 'Back to dashboard' : 'Back to sign in'}</Link>}>
+      {invalidLink ? (
+        <div className="auth-state-panel"><Link to={user ? profileLink('verification') : '/register'} className="login-submit">
+          {user ? 'Open Profile' : 'Open account setup'}
+        </Link></div>
+      ) : (
+        <form className="login-form" onSubmit={submit} aria-busy={saving}>
+          {requirePassword && (
+            <>
+              <div className="login-field">
+                <label htmlFor="setup-password">New password</label>
+                <input id="setup-password" type="password" autoComplete="new-password" minLength={8}
+                  aria-describedby="setup-password-hint" required value={password} onChange={event => setPassword(event.target.value)} />
+                <small id="setup-password-hint">{passwordHint}</small>
+              </div>
+              <div className="login-field">
+                <label htmlFor="setup-confirmation">Confirm new password</label>
+                <input id="setup-confirmation" type="password" autoComplete="new-password" required
+                  value={confirmation} onChange={event => setConfirmation(event.target.value)} />
+              </div>
+            </>
+          )}
+          {error && <p className="login-error" role="alert">{error}</p>}
+          <button type="submit" className="login-submit" disabled={saving}>{saving ? 'Verifying…' : 'Verify email'}</button>
+        </form>
+      )}
+    </AuthEntryLayout>
   )
 }

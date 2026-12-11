@@ -25,8 +25,8 @@ pids
 
 # Local environment files
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.local
 
 # Editor directories and files

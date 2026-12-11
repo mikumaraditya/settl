@@ -35,59 +35,130 @@ export const computeBalances = (expenses, settlements = []) => {
   return balance;
 };
 
-/**
- * Simplifies debts among a group.
- *
- * @param {Array} expenses  - Populated expense documents
- * @param {Array} settlements - Existing settlement records (already paid debts).
- *   Each settlement {from, to, amount} reduces the outstanding balance so the
- *   returned transactions represent ONLY what is still owed.
- */
+export function getAgedDebtByRecipient(expenses, confirmedSettlements, userId, now = Date.now()) {
+  const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+  const getTime = (date) => date ? new Date(date).getTime() || now : now;
+  const id = person => (person?._id || person)?.toString();
+  const entries = [
+    ...expenses.map(expense => ({
+      time: getTime(expense.createdAt),
+      delta: computeBalances([expense])[userId] || 0,
+      recipient: id(expense.paidBy),
+    })),
+    ...confirmedSettlements.map(settlement => ({
+      time: getTime(settlement.updatedAt || settlement.createdAt),
+      delta: computeBalances([], [settlement])[userId] || 0,
+      recipient: id(settlement.to),
+      payment: true,
+    })),
+  ].sort((a, b) => a.time - b.time);
+
+  let credit = 0;
+  let shares = [];
+  for (const { time, delta, payment, recipient } of entries) {
+    if (delta < 0) {
+      const covered = Math.min(credit, -delta);
+      credit -= covered;
+      if (-delta > covered) {
+        shares.push({ recipient, paise: -delta - covered, aged: !payment && time <= cutoff });
+      }
+    } else if (delta > 0) {
+      let remaining = delta;
+      // A confirmed payment first covers shares owed to that recipient.
+      // General credits and any remainder cover the oldest shares first.
+      const applyCredit = recipientId => {
+        for (const share of shares) {
+          if (!remaining) break;
+          if (recipientId && share.recipient !== recipientId) continue;
+          const covered = Math.min(remaining, share.paise);
+          share.paise -= covered;
+          remaining -= covered;
+        }
+      };
+      if (payment) applyCredit(recipient);
+      applyCredit();
+      credit += remaining;
+      shares = shares.filter(share => share.paise > 0);
+    }
+  }
+  const agedByRecipient = new Map();
+  for (const share of shares) {
+    if (share.aged) agedByRecipient.set(share.recipient, (agedByRecipient.get(share.recipient) || 0) + share.paise);
+  }
+  return agedByRecipient;
+}
+
+export function allocateAgedPayments(agedByRecipient, outgoing) {
+  // Keep directly attributable shares with the same recipient where possible.
+  // Simplification can move debt to another recipient, so allocate the
+  // remainder only after each direct share has claimed its part of the balance.
+  let unassigned = [...agedByRecipient.values()].reduce((sum, paise) => sum + paise, 0);
+  const edges = outgoing.map(({ to, amount }) => {
+    const totalPaise = Math.round(amount * 100);
+    const directPaise = Math.min(totalPaise, agedByRecipient.get(to) || 0);
+    unassigned -= directPaise;
+    return { to, totalPaise, agedPaise: directPaise };
+  });
+  for (const edge of edges) {
+    const reassigned = Math.min(unassigned, edge.totalPaise - edge.agedPaise);
+    edge.agedPaise += reassigned;
+    unassigned -= reassigned;
+  }
+  return edges;
+}
+
 const simplifyDebts = (expenses, settlements = []) => {
-  const toRupees = (paise) => paise / 100;
-
   const balance = computeBalances(expenses, settlements);
-
-  // Step 3: separate into creditors (net positive) and debtors (net negative)
   const creditors = [];
-  const debtors   = [];
+  const debtors = [];
 
-  Object.entries(balance).forEach(([userId, amount]) => {
-    if (amount > 0) creditors.push({ userId, amount });
-    if (amount < 0) debtors.push({ userId, amount: -amount });
-  });
+  for (const [userId, paise] of Object.entries(balance)) {
+    if (paise > 0) creditors.push({ userId, paise });
+    if (paise < 0) debtors.push({ userId, paise: -paise });
+  }
 
-  // Step 4: sort largest first for optimal greedy matching, using userId as tie-breaker
-  creditors.sort((a, b) => {
-    if (b.amount !== a.amount) return b.amount - a.amount;
-    return a.userId.localeCompare(b.userId);
-  });
-  debtors.sort((a, b) => {
-    if (b.amount !== a.amount) return b.amount - a.amount;
-    return a.userId.localeCompare(b.userId);
-  });
+  const byLargestBalance = (a, b) => b.paise - a.paise || a.userId.localeCompare(b.userId);
+  creditors.sort(byLargestBalance);
+  debtors.sort(byLargestBalance);
 
-  // Step 5: greedy matching — minimise number of transactions
+  // Each match clears at least one remaining debtor or creditor.
   const transactions = [];
-  let i = 0, j = 0;
+  let creditorIndex = 0;
+  let debtorIndex = 0;
 
-  while (i < creditors.length && j < debtors.length) {
-    const settle = Math.min(creditors[i].amount, debtors[j].amount);
-
+  while (creditorIndex < creditors.length && debtorIndex < debtors.length) {
+    const creditor = creditors[creditorIndex];
+    const debtor = debtors[debtorIndex];
+    const paymentPaise = Math.min(creditor.paise, debtor.paise);
     transactions.push({
-      from:   debtors[j].userId,
-      to:     creditors[i].userId,
-      amount: toRupees(settle),
+      from: debtor.userId,
+      to: creditor.userId,
+      amount: paymentPaise / 100,
     });
-
-    creditors[i].amount -= settle;
-    debtors[j].amount   -= settle;
-
-    if (creditors[i].amount === 0) i++;
-    if (debtors[j].amount   === 0) j++;
+    creditor.paise -= paymentPaise;
+    debtor.paise -= paymentPaise;
+    if (creditor.paise === 0) creditorIndex++;
+    if (debtor.paise === 0) debtorIndex++;
   }
 
   return transactions;
 };
 
 export default simplifyDebts;
+
+export function getPaymentTransactions(expenses, confirmed, held) {
+  const confirmedTransactions = simplifyDebts(expenses, confirmed);
+  const projected = held.filter(payment => payment.from && payment.to)
+    .map(({ from, to, amount }) => ({ from, to, amount }));
+  if (!projected.length) return { confirmedTransactions, payableTransactions: confirmedTransactions };
+
+  // Only offer amounts payable to the same person before and after the held
+  // transfers. A receipt still under review cannot create a new payment or refund.
+  const projectedByPair = new Map(simplifyDebts(expenses, [...confirmed, ...projected])
+    .map(({ from, to, amount }) => [`${from}:${to}`, amount]));
+  const payableTransactions = confirmedTransactions.flatMap(transaction => {
+    const amount = Math.min(transaction.amount, projectedByPair.get(`${transaction.from}:${transaction.to}`) || 0);
+    return amount > 0 ? [{ ...transaction, amount }] : [];
+  });
+  return { confirmedTransactions, payableTransactions };
+}

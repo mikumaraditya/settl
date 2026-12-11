@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { pendingActivitySchema } from "./ActivityLog.js";
 
 const expenseSchema = new mongoose.Schema(
   {
@@ -39,14 +40,6 @@ const expenseSchema = new mongoose.Schema(
           type: Boolean,
           default: false,
         },
-        acknowledged: {
-          type: Boolean,
-          default: false,
-        },
-        acknowledgedAt: {
-          type: Date,
-          default: null,
-        },
       },
     ],
     splitType: {
@@ -72,11 +65,15 @@ const expenseSchema = new mongoose.Schema(
       type: String,
       match: /^[a-f0-9]{64}$/,
     },
+    pendingActivity: { type: [pendingActivitySchema], default: undefined, select: false },
   },
   { timestamps: true },
 );
 
 expenseSchema.index({ group: 1, createdAt: -1 });
+expenseSchema.index({ group: 1, "pendingActivity._id": 1 }, {
+  partialFilterExpression: { "pendingActivity._id": { $exists: true } },
+});
 expenseSchema.index(
   { createdBy: 1, idempotencyKey: 1 },
   {

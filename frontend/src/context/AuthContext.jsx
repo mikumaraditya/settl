@@ -1,5 +1,5 @@
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import axios from '../api/axios'
 
 const AuthContext = createContext()
@@ -8,6 +8,10 @@ const withoutToken = (userData) => {
   if (!userData) return null
   const safeUser = { ...userData }
   delete safeUser.token
+  if (Number.isFinite(safeUser.sessionRemainingMs)) {
+    safeUser.sessionDeadline = Date.now() + safeUser.sessionRemainingMs
+  }
+  delete safeUser.sessionRemainingMs
   return safeUser
 }
 
@@ -15,19 +19,41 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null)
   const [isAuthLoading, setIsAuthLoading] = useState(true)
   const [authError, setAuthError] = useState('')
+  const [logoutError, setLogoutError] = useState('')
+  const [signingOut, setSigningOut] = useState(false)
+  const logoutPending = useRef(false)
+
+  const deadline = user?.sessionDeadline
+  useEffect(() => {
+    if (!Number.isFinite(deadline)) return
+    const expireIfDue = () => {
+      if (Date.now() >= deadline) {
+        setUser(current => current?.sessionDeadline === deadline ? null : current)
+        setAuthError('')
+      }
+    }
+    const timer = window.setTimeout(expireIfDue, Math.max(0, deadline - Date.now()))
+    document.addEventListener('visibilitychange', expireIfDue)
+    window.addEventListener('pageshow', expireIfDue)
+    window.addEventListener('focus', expireIfDue)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', expireIfDue)
+      window.removeEventListener('pageshow', expireIfDue)
+      window.removeEventListener('focus', expireIfDue)
+    }
+  }, [deadline])
 
   const refreshSession = useCallback(async () => {
     try {
       const { data } = await axios.get('/auth/me')
       const safeUser = withoutToken(data)
       setUser(safeUser)
-      localStorage.setItem('settl_user', JSON.stringify(safeUser))
       setAuthError('')
       return safeUser
     } catch (error) {
       if (error.response?.status === 401) {
         setUser(null)
-        localStorage.removeItem('settl_user')
         setAuthError('')
         return null
       }
@@ -45,6 +71,16 @@ export const AuthProvider = ({ children }) => {
   }, [refreshSession])
 
   useEffect(() => {
+    if (!user?._id || user.isEmailVerified) return
+    const handleVerification = (event) => {
+      if (event.key === `settl:email-verified:${user._id}`) void refreshSession()
+    }
+    window.addEventListener('storage', handleVerification)
+    return () => window.removeEventListener('storage', handleVerification)
+  }, [user?._id, user?.isEmailVerified, refreshSession])
+
+  useEffect(() => {
+    localStorage.removeItem('settl_user') // Clear profiles cached by earlier versions.
     let isActive = true
 
     axios.get('/auth/me')
@@ -52,14 +88,12 @@ export const AuthProvider = ({ children }) => {
         if (!isActive) return
         const safeUser = withoutToken(data)
         setUser(safeUser)
-        localStorage.setItem('settl_user', JSON.stringify(safeUser))
         setAuthError('')
       })
       .catch((error) => {
         if (!isActive) return
         if (error.response?.status === 401) {
           setUser(null)
-          localStorage.removeItem('settl_user')
           setAuthError('')
           return
         }
@@ -77,36 +111,42 @@ export const AuthProvider = ({ children }) => {
   const login = useCallback((userData) => {
     const safeUser = withoutToken(userData)
     if (safeUser) {
-      localStorage.setItem('settl_user', JSON.stringify(safeUser))
       setUser(safeUser)
     } else {
-      localStorage.removeItem('settl_user')
       setUser(null)
     }
     setAuthError('')
+    setLogoutError('')
     setIsAuthLoading(false)
   }, [])
 
   const logout = useCallback(async () => {
+    if (logoutPending.current) return false
+    logoutPending.current = true
+    setSigningOut(true)
+    setLogoutError('')
     try {
-      await axios.post('/auth/logout')
-    } catch (error) {
-      console.error('Failed to logout on server:', error)
+      await axios.post('/auth/logout', undefined, { timeout: 10000 })
+    } catch {
+      setLogoutError('Could not sign out. Please try again.')
+      return false
+    } finally {
+      logoutPending.current = false
+      setSigningOut(false)
     }
 
-    localStorage.removeItem('settl_user')
     sessionStorage.removeItem('settl_tips')
     sessionStorage.removeItem('settl_tip_index')
     setUser(null)
     setAuthError('')
     setIsAuthLoading(false)
+    return true
   }, [])
 
   const markEmailVerified = useCallback(() => {
     setUser(current => {
       if (!current) return current
       const updated = { ...current, isEmailVerified: true }
-      localStorage.setItem('settl_user', JSON.stringify(updated))
       return updated
     })
   }, [])
@@ -116,6 +156,8 @@ export const AuthProvider = ({ children }) => {
       user,
       isAuthLoading,
       authError,
+      logoutError,
+      signingOut,
       refreshSession,
       retrySession,
       login,

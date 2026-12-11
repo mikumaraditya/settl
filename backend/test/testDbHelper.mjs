@@ -1,4 +1,6 @@
 import dotenv from "dotenv";
+import mongoose from "mongoose";
+import { randomBytes } from "node:crypto";
 import path from "path";
 import { fileURLToPath } from "url";
 
@@ -6,14 +8,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
 /**
- * Validates and returns the isolated test database configuration.
+ * Validates the MongoDB configuration before choosing a fresh database for
+ * each test file. The configured database is a naming prefix and is left alone.
  * - Requires MONGO_URI_TEST to be set in environment or backend/.env.
  * - Parses both MONGO_URI_TEST and MONGO_URI using the standard URL class.
  * - Extracts database names (pathname without leading slash).
  * - Refuses to run unless testDbName ends with "_test" and differs from devDbName.
  * - Never prints connection strings or credentials.
  */
-export function getTestDbConfig() {
+function getTestDbConfig() {
   const testUri = process.env.MONGO_URI_TEST;
   if (!testUri) {
     console.error("❌ Fatal: MONGO_URI_TEST is missing from environment and backend/.env. Tests require an isolated test database.");
@@ -50,5 +53,29 @@ export function getTestDbConfig() {
     }
   }
 
-  return { testUri, testDbName };
+  const prefix = testDbName.slice(0, -5).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "settl";
+  return { testUri, testDbName: `${prefix}_${randomBytes(12).toString("hex")}_test` };
+}
+
+let activeTestDatabase;
+
+export async function connectTestDatabase() {
+  const { testUri, testDbName } = getTestDbConfig();
+  await mongoose.connect(testUri, { dbName: testDbName });
+  activeTestDatabase = testDbName;
+  return testDbName;
+}
+
+export async function disconnectTestDatabase() {
+  try {
+    if (activeTestDatabase && mongoose.connection.readyState === 1) {
+      if (mongoose.connection.name !== activeTestDatabase) {
+        throw new Error("Refusing to drop a database outside the test connection");
+      }
+      await mongoose.connection.dropDatabase();
+    }
+  } finally {
+    activeTestDatabase = undefined;
+    await mongoose.disconnect();
+  }
 }

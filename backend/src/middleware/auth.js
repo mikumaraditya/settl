@@ -1,22 +1,34 @@
-import jwt from "jsonwebtoken";
+import User from "../models/User.js";
+import RevokedSession from "../models/RevokedSession.js";
+import { getSessionToken, readSession } from "../utils/session.js";
 
-const protect = (req, res, next) => {
-  let token = req.headers.authorization?.split(" ")[1];
-
-  if (!token && req.cookies) {
-    token = req.cookies.token;
-  }
+const protect = async (req, res, next) => {
+  if (req.sessionAccount) return next();
+  const token = getSessionToken(req);
 
   if (!token) {
     return res.status(401).json({ message: "No token, not authorized" });
   }
 
+  let decoded;
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = decoded;
-    next();
+    decoded = readSession(token);
   } catch {
-    res.status(401).json({ message: "Token invalid" });
+    return res.status(401).json({ message: "Token invalid" });
+  }
+  try {
+    const [account, revoked] = await Promise.all([
+      User.findById(decoded.id).select("sessionVersion name email upiId isEmailVerified +googleSubject").lean(),
+      RevokedSession.exists({ _id: decoded.sessionId }),
+    ]);
+    if (!account || revoked || (account.sessionVersion ?? 0) !== (decoded.sessionVersion ?? 0)) {
+      return res.status(401).json({ message: "Session is no longer valid" });
+    }
+    req.user = decoded;
+    req.sessionAccount = account;
+    next();
+  } catch (error) {
+    next(error);
   }
 };
 

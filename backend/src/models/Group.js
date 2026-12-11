@@ -11,6 +11,7 @@ const groupSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    privateUntilVerified: { type: Boolean, default: false, select: false },
     members: [
       {
         user: {
@@ -24,10 +25,23 @@ const groupSchema = new mongoose.Schema(
         },
       },
     ],
+    pendingInvitations: {
+      type: [{
+        _id: false,
+        user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+        invitedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+      }],
+      default: undefined,
+      select: false,
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
+    },
+    owner: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
     },
     // Optional request identity prevents duplicate groups after uncertain retries.
     idempotencyKey: {
@@ -73,6 +87,11 @@ const groupSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    chatWriteLeases: {
+      type: [{ _id: false, token: String, expiresAt: Date }],
+      default: undefined,
+      select: false,
+    },
     // A single owner-token lease serializes balance-affecting writes across
     // expense and settlement routes. The token prevents stale requests from
     // releasing a newer request's reservation.
@@ -111,7 +130,10 @@ groupSchema.index(
   },
 );
 
-// Supports the frequent membership filter used by group lists and Finn tools.
+// Supports the frequent membership filter used by group lists.
 groupSchema.index({ "members.user": 1 });
+groupSchema.index({ "pendingInvitations.user": 1 }, {
+  partialFilterExpression: { "pendingInvitations.user": { $exists: true } },
+});
 
 export default mongoose.model("Group", groupSchema);

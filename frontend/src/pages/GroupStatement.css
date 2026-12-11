@@ -1,0 +1,43 @@
+.group-statement { max-width: 58rem; margin-inline: auto; }
+.group-statement .ledger-header button { justify-self: start; }
+.group-statement h2 { font-size: 1.15rem; font-weight: 750; }
+.group-statement h2, .statement-access { display: flex; align-items: center; gap: .45rem; }
+.group-statement h2 .ledger-icon, .statement-access .ledger-icon { color: var(--ledger-accent); }
+.group-statement .statement-page-label { margin-bottom: .35rem; color: #cce8d9; font-size: .9rem; font-weight: 600; }
+.statement-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; }
+.statement-summary > div { padding: clamp(.65rem, 2vw, 1.05rem); border-radius: .9rem; border: 1px solid var(--ledger-border); background: var(--ledger-wash); }
+.statement-summary dt { color: var(--ledger-muted); font-size: .82rem; }
+.statement-summary dd { margin-top: .3rem; font-size: clamp(1.1rem, 4vw, 1.55rem); font-weight: 800; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.group-statement .ledger-panel > p { margin-block: .3rem .55rem; }
+.statement-rows { display: grid; }
+.statement-rows li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+  align-items: baseline;
+  gap: .35rem .8rem;
+  padding-block: .7rem;
+  border-bottom: 1px solid var(--ledger-border);
+  overflow-wrap: anywhere;
+}
+.statement-rows li:last-child { border-bottom: 0; padding-bottom: 0; }
+.statement-amount { text-align: end; font-variant-numeric: tabular-nums; }
+.statement-self { margin-inline-start: .45rem; color: var(--ledger-muted); font-size: .75rem; }
+.statement-balance { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: .28rem .55rem; }
+.statement-balance > span { padding: .12rem .45rem; border-radius: .4rem; background: var(--ledger-wash); font-size: .75rem; color: var(--ledger-muted); }
+.statement-balance[data-status="receive"] > span, .statement-balance[data-status="settled"] > span { color: var(--ledger-accent); }
+.statement-balance[data-status="pay"] > span { color: var(--ledger-danger); }
+.statement-balance[data-status="waiting"] > span, .statement-pending h2 .ledger-icon { color: var(--ledger-ink); }
+.statement-pending { border-inline-start: 3px solid #c58b42; }
+.statement-pending .ledger-back { margin-top: .35rem; }
+.statement-share-link {
+  width: 100%;
+  padding: .65rem;
+  border: 1px solid var(--ledger-border);
+  border-radius: .7rem;
+  background: var(--ledger-panel);
+}
+@media (max-width: 360px) {
+  .statement-rows li { grid-template-columns: 1fr; }
+  .statement-amount { text-align: start; }
+  .statement-balance { justify-content: start; }
+}

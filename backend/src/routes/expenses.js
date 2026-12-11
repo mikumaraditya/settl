@@ -4,179 +4,32 @@ import mongoose from 'mongoose';
 import rateLimit from 'express-rate-limit';
 import { createRateLimitStore } from '../config/rateLimitStore.js';
 import Expense from '../models/Expense.js';
+import User from '../models/User.js';
 import Group from '../models/Group.js';
 import Settlement from '../models/Settlement.js';
 import SettlementSchedule from '../models/SettlementSchedule.js';
 import ActivityLog from '../models/ActivityLog.js';
+import { newGroupActivity, publishGroupActivity, syncPendingActivity } from '../services/groupActivity.js';
 import protect from '../middleware/auth.js';
-import requireVerified from '../middleware/requireVerified.js';
-import { getIO } from '../socket.js';
-import { clearInsightCaches, recordTrustScoreSnapshots, recordTrustScoreSnapshot } from './insights.js';
+import { canExploreGroup, verificationRequired } from '../middleware/requireVerified.js';
+import { emitToGroupMembers } from '../socket.js';
 import { reserveGroupMutation, releaseGroupMutation } from '../utils/groupMutation.js';
+import { normalizeExpenseInput } from '../utils/expenseInput.js';
 
 const router = express.Router();
+const hasUnverifiedSplitMember = (splits, actor) => User.exists({
+  _id: { $in: splits.map(split => split.user), $ne: actor }, isEmailVerified: { $ne: true },
+});
+const unverifiedSplit = { message: "All split members must verify their email before they can be included in an expense." };
 
-router.use(protect, requireVerified);
+router.use(protect);
 
 
-const allowedExpenseCategories = new Set([
-  "food", "travel", "shopping", "rent", "entertainment",
-  "fuel", "groceries", "medical", "other",
-]);
-
-const normalizeExpenseInput = (body = {}, group, userId) => {
-  const description = typeof body.description === "string" ? body.description.trim() : "";
-  if (!description) return { ok: false, status: 400, message: "Expense description is required" };
-  if (description.length > 120) return { ok: false, status: 400, message: "Expense description cannot exceed 120 characters" };
-
-  const amount = Number(body.amount);
-  const totalPaise = Math.round(amount * 100);
-  if (
-    !Number.isFinite(amount) ||
-    !Number.isSafeInteger(totalPaise) ||
-    totalPaise <= 0 ||
-    Math.abs(amount * 100 - totalPaise) > 0.000001
-  ) {
-    return { ok: false, status: 400, message: "Amount must be a positive value with at most two decimal places" };
+const requireExpenseDescription = (req, res, next) => {
+  if (typeof req.body?.description !== "string" || !req.body.description.trim()) {
+    return res.status(400).json({ message: "Expense description is required" });
   }
-
-  const splitType = body.splitType || "equal";
-  if (!["equal", "exact", "percentage"].includes(splitType)) {
-    return { ok: false, status: 400, message: "Invalid split type" };
-  }
-
-  const category = body.category || "other";
-  if (!allowedExpenseCategories.has(category)) {
-    return { ok: false, status: 400, message: "Please select a valid expense category" };
-  }
-
-  const paidBy = body.paidBy || userId;
-  if (!mongoose.isValidObjectId(paidBy) || paidBy.toString() !== userId) {
-    return { ok: false, status: 403, message: "You can only record expenses that you paid" };
-  }
-
-  const memberIds = new Set(group.members.map((member) => member.user.toString()));
-  const rawMembers = body.members === undefined
-    ? group.members.map((member) => member.user.toString())
-    : body.members;
-  if (!Array.isArray(rawMembers) || rawMembers.length === 0) {
-    return { ok: false, status: 400, message: "Select at least one group member to split this expense" };
-  }
-
-  const selectedIds = rawMembers.map((memberId) => memberId?.toString());
-  if (
-    selectedIds.some((memberId) => !mongoose.isValidObjectId(memberId) || !memberIds.has(memberId)) ||
-    new Set(selectedIds).size !== selectedIds.length
-  ) {
-    return { ok: false, status: 400, message: "Split members must be unique members of this group" };
-  }
-
-  const splitListMatchesSelection = (candidateSplits) => {
-    const ids = candidateSplits.map((split) => split.user?.toString());
-    return (
-      ids.length === selectedIds.length &&
-      new Set(ids).size === ids.length &&
-      ids.every((memberId) => selectedIds.includes(memberId))
-    );
-  };
-
-  let finalSplits;
-  if (splitType === "equal") {
-    const baseShare = Math.floor(totalPaise / selectedIds.length);
-    const remainder = totalPaise % selectedIds.length;
-    finalSplits = selectedIds.map((memberId, index) => ({
-      user: memberId,
-      amount: (baseShare + (index === 0 ? remainder : 0)) / 100,
-      paid: memberId === paidBy.toString(),
-    }));
-  } else {
-    const splits = body.splits;
-    if (!Array.isArray(splits) || splits.length === 0) {
-      return { ok: false, status: 400, message: "Add the split amounts before saving this expense" };
-    }
-    if (splits.some((split) => !split || typeof split !== "object")) {
-      return { ok: false, status: 400, message: "Each split must include a group member and a value" };
-    }
-
-    if (splitType === "exact") {
-      const candidates = splits.map((split) => {
-        const value = Number(split.amount);
-        const paise = Math.round(value * 100);
-        return {
-          user: split.user,
-          amount: paise / 100,
-          paise,
-          paid: split.user?.toString() === paidBy.toString(),
-          validAmount: Number.isFinite(value) &&
-            Number.isSafeInteger(paise) &&
-            paise > 0 &&
-            Math.abs(value * 100 - paise) <= 0.000001,
-        };
-      });
-      if (candidates.some((split) => !split.validAmount)) {
-        return { ok: false, status: 400, message: "Each exact split must be a positive amount with at most two decimal places" };
-      }
-      if (candidates.reduce((sum, split) => sum + split.paise, 0) !== totalPaise) {
-        return { ok: false, status: 400, message: "Exact split amounts must add up to the expense total" };
-      }
-      if (!splitListMatchesSelection(candidates)) {
-        return { ok: false, status: 400, message: "Each selected group member must have exactly one split amount" };
-      }
-      finalSplits = candidates.map(({ user, amount, paid }) => ({ user, amount, paid }));
-    } else {
-      const percentages = splits.map((split) => Number(split.percentage));
-      if (
-        percentages.some((value) => !Number.isFinite(value) || value <= 0 || value > 100) ||
-        Math.abs(percentages.reduce((sum, value) => sum + value, 0) - 100) > 0.000001
-      ) {
-        return { ok: false, status: 400, message: "Split percentages must be positive and add up to 100" };
-      }
-      if (!splitListMatchesSelection(splits)) {
-        return { ok: false, status: 400, message: "Each selected group member must have exactly one split percentage" };
-      }
-
-      const allocations = splits.map((split, index) => {
-        const exactPaise = (percentages[index] / 100) * totalPaise;
-        const basePaise = Math.floor(exactPaise);
-        return {
-          user: split.user,
-          percentage: percentages[index],
-          paid: split.user?.toString() === paidBy.toString(),
-          paise: basePaise,
-          remainder: exactPaise - basePaise,
-        };
-      });
-      let unallocatedPaise = totalPaise - allocations.reduce((sum, item) => sum + item.paise, 0);
-      const remainderOrder = allocations
-        .map((item, index) => ({ index, remainder: item.remainder }))
-        .sort((a, b) => b.remainder - a.remainder || a.index - b.index);
-      for (let index = 0; index < unallocatedPaise; index += 1) {
-        allocations[remainderOrder[index].index].paise += 1;
-      }
-      if (allocations.some((item) => item.paise <= 0)) {
-        return { ok: false, status: 400, message: "Each selected member must receive at least ₹0.01 in a percentage split" };
-      }
-      finalSplits = allocations.map((item) => ({
-        user: item.user,
-        amount: item.paise / 100,
-        percentage: item.percentage,
-        paid: item.paid,
-      }));
-    }
-  }
-
-  return {
-    ok: true,
-    value: {
-      description,
-      amount: totalPaise / 100,
-      totalPaise,
-      paidBy: paidBy.toString(),
-      splits: finalSplits,
-      splitType,
-      category,
-    },
-  };
+  next();
 };
 
 const hasProtectedFinancialHistory = async (expense) => {
@@ -229,7 +82,7 @@ const expenseCreateLimiter = rateLimit({
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ADD EXPENSE
-router.post("/", expenseCreateLimiter, async (req, res) => {
+router.post("/", expenseCreateLimiter, requireExpenseDescription, async (req, res) => {
   const body = req.body || {};
   const targetGroupId = body.groupId || body.group;
   let reservedGroupId = null;
@@ -268,10 +121,24 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
     const { group } = reservation;
     reservedGroupId = group._id;
     reservedMutationToken = reservation.token;
+    if (!canExploreGroup(req, group)) return res.status(403).json(verificationRequired);
 
-    const normalized = normalizeExpenseInput(body, group, req.user.id);
+    const existingExpense = idempotencyKey && await Expense.findOne({
+      createdBy: req.user.id,
+      idempotencyKey,
+    }).select("_id idempotencyHash");
+    // A replay still requires group access. The saved hash verifies the original
+    // split even if group membership has changed since the expense was saved.
+    const normalized = normalizeExpenseInput(body, group, req.user.id, Boolean(existingExpense));
     if (!normalized.ok) {
+      await releaseGroupMutation(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
       return res.status(normalized.status).json({ message: normalized.message });
+    }
+    if (!existingExpense && await hasUnverifiedSplitMember(normalized.value.splits, req.user.id)) {
+      await releaseGroupMutation(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
+      return res.status(400).json(unverifiedSplit);
     }
     const {
       description,
@@ -282,8 +149,7 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
       category,
     } = normalized.value;
 
-    const idempotencyHash = idempotencyKey
-      ? createHash("sha256").update(JSON.stringify({
+    const hashExpenseRequest = (splits) => createHash("sha256").update(JSON.stringify({
         groupId: targetGroupId.toString(),
         createdBy: req.user.id,
         description,
@@ -291,37 +157,39 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
         paidBy: paidBy.toString(),
         splitType,
         category,
-        splits: finalSplits
+        splits: splits
           .map(split => ({
             user: split.user.toString(),
             amountPaise: Math.round(split.amount * 100),
           }))
           .sort((a, b) => a.user.localeCompare(b.user)),
-      })).digest("hex")
-      : null;
+      })).digest("hex");
+    const idempotencyHash = idempotencyKey ? hashExpenseRequest(finalSplits) : null;
 
-    // A retry with the same key and same normalized payload returns the
-    // original expense. Reusing a key for a different payload is a conflict.
-    if (idempotencyKey) {
-      const existingExpense = await Expense.findOne({
-        createdBy: req.user.id,
-        idempotencyKey,
-      }).select("_id idempotencyHash");
-
-      if (existingExpense) {
-        if (existingExpense.idempotencyHash !== idempotencyHash) {
-          return res.status(409).json({
-            code: "IDEMPOTENCY_KEY_REUSED",
-            message: "This expense request key was already used for different details. Start a new expense request.",
-          });
-        }
-
-        const replayedExpense = await Expense.findById(existingExpense._id)
-          .populate("paidBy", "name email")
-          .populate("splits.user", "name email upiId");
-        return res.status(200).json(replayedExpense || existingExpense);
+    const respondWithExistingExpense = async (existingExpense) => {
+      // Older equal splits assigned all leftover paise to the first member.
+      const remainder = totalPaise % finalSplits.length;
+      const legacyHash = splitType === "equal" && remainder > 1 && hashExpenseRequest(finalSplits.map((split, index) => ({
+        ...split,
+        amount: (Math.floor(totalPaise / finalSplits.length) + (index === 0 ? remainder : 0)) / 100,
+      })));
+      if (existingExpense.idempotencyHash !== idempotencyHash && existingExpense.idempotencyHash !== legacyHash) {
+        return res.status(409).json({
+          code: "IDEMPOTENCY_KEY_REUSED",
+          message: "This expense request key was already used for different details. Start a new expense request.",
+        });
       }
-    }
+
+      const replayedExpense = await Expense.findById(existingExpense._id)
+        .populate("paidBy", "name email")
+        .populate("splits.user", "name email upiId");
+      await releaseGroupMutation(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
+      reservedMutationToken = null;
+      return res.status(200).json(replayedExpense || existingExpense);
+    };
+
+    if (existingExpense) return await respondWithExistingExpense(existingExpense);
 
     let expense;
     try {
@@ -349,17 +217,7 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
         idempotencyKey,
       });
       if (!existingExpense) throw createError;
-      if (existingExpense.idempotencyHash !== idempotencyHash) {
-        return res.status(409).json({
-          code: "IDEMPOTENCY_KEY_REUSED",
-          message: "This expense request key was already used for different details. Start a new expense request.",
-        });
-      }
-
-      const replayedExpense = await Expense.findById(existingExpense._id)
-        .populate("paidBy", "name email")
-        .populate("splits.user", "name email upiId");
-      return res.status(200).json(replayedExpense || existingExpense);
+      return await respondWithExistingExpense(existingExpense);
     }
 
     let responseExpense = expense;
@@ -385,30 +243,11 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
       },
     }).catch(error => console.error("Could not record expense-added activity:", error));
 
-    try {
-      getIO()?.to(targetGroupId.toString()).emit("expense_added", responseExpense);
-    } catch (socketError) {
-      console.warn("Expense notification could not be delivered:", socketError);
-    }
+    await emitToGroupMembers(targetGroupId, "expense_added", responseExpense);
 
-    // The expense is committed; release the group mutation lease before
-    // running score queries for every participant so leaderboard bookkeeping
-    // cannot block the next financial write.
     await releaseGroupMutation(reservedGroupId, reservedMutationToken);
     reservedGroupId = null;
     reservedMutationToken = null;
-
-    try {
-      const affectedUsers = [paidBy, ...finalSplits.map(split => split.user)];
-      clearInsightCaches(affectedUsers);
-      await recordTrustScoreSnapshots(
-        affectedUsers,
-        `expense_added:${expense._id}`,
-        "A shared expense was added to your group activity"
-      );
-    } catch (cacheError) {
-      console.warn("Expense Trust Score update could not be completed:", cacheError);
-    }
     return res.status(201).json(responseExpense);
   } catch (error) {
     console.error("Error creating expense:", error);
@@ -427,59 +266,6 @@ router.post("/", expenseCreateLimiter, async (req, res) => {
   }
 });
 
-// Member acknowledgement for their own share of an upfront group expense.
-router.patch("/:expenseId/splits/:splitUserId/acknowledge", async (req, res) => {
-  try {
-    const { expenseId, splitUserId } = req.params;
-    if (!mongoose.isValidObjectId(expenseId) || !mongoose.isValidObjectId(splitUserId)) {
-      return res.status(400).json({ message: "Invalid expense or member id" });
-    }
-    if (splitUserId !== req.user.id) {
-      return res.status(403).json({ message: "You can only acknowledge your own expense share" });
-    }
-    const expense = await Expense.findById(expenseId);
-    if (!expense) return res.status(404).json({ message: "Expense not found" });
-    if (expense.paidBy?.toString() === req.user.id) {
-      return res.status(400).json({ message: "The upfront payer cannot acknowledge their own paid share" });
-    }
-    const group = await Group.findById(expense.group);
-    if (!group) return res.status(404).json({ message: "Group not found" });
-    if (!group.members.some(member => member.user?.toString() === req.user.id)) {
-      return res.status(403).json({ message: "You are not a member of this group" });
-    }
-    const split = expense.splits.find(item => item.user?.toString() === req.user.id);
-    if (!split) return res.status(404).json({ message: "Your share is not part of this expense" });
-    if (!split.acknowledged) {
-      split.acknowledged = true;
-      split.acknowledgedAt = new Date();
-      await expense.save();
-    }
-    clearInsightCaches([expense.paidBy, ...expense.splits.map(item => item.user)]);
-    try {
-      await recordTrustScoreSnapshot(expense.paidBy, {
-        eventId: `expense_acknowledged:${expense._id}:${req.user.id}`,
-        reason: "A group member acknowledged their share of an upfront expense",
-      });
-    } catch (scoreError) {
-      console.warn("Upfront contribution Trust Score update could not be completed:", scoreError);
-    }
-    const updated = await Expense.findById(expenseId)
-      .populate("paidBy", "name email")
-      .populate("splits.user", "name email upiId");
-    try {
-      // Acknowledgment changes the payer's upfront-contribution bonus and must
-      // refresh the other group members' expense details and Trust Score view.
-      getIO()?.to(expense.group.toString()).emit("expense_updated", updated);
-    } catch (socketError) {
-      console.warn("Expense acknowledgment update could not be delivered:", socketError);
-    }
-    return res.json(updated);
-  } catch (error) {
-    console.error("Error acknowledging expense share:", error);
-    return res.status(500).json({ message: "Unable to acknowledge this expense share." });
-  }
-});
-
 // GET EXPENSES FOR A GROUP — with month-wise pagination
 //
 // Query params:
@@ -489,9 +275,9 @@ router.patch("/:expenseId/splits/:splitUserId/acknowledge", async (req, res) => 
 // Response:
 //   { expenses, totalMonths, loadedMonths, hasMore }
 // ─────────────────────────────────────────────────────────────────────────────
-router.get("/group/:groupId", protect, async (req, res) => {
+router.get("/group/:groupId", async (req, res) => {
   try {
-    const group = await Group.findById(req.params.groupId);
+    const group = await Group.findById(req.params.groupId).select("+privateUntilVerified");
     if (!group) {
       return res.status(404).json({ message: "Group not found" });
     }
@@ -502,6 +288,7 @@ router.get("/group/:groupId", protect, async (req, res) => {
     if (!isMember) {
       return res.status(403).json({ message: "You are not a member of this group" });
     }
+    if (!canExploreGroup(req, group)) return res.status(403).json(verificationRequired);
 
     // Record-based pagination is used by compact cross-group views (such as
     // the dashboard). Keep the existing month-based pagination unchanged for
@@ -591,7 +378,7 @@ router.get("/group/:groupId", protect, async (req, res) => {
  * as deletion. Expenses used by pending/confirmed settlements or active
  * schedules are immutable so historical payment calculations cannot drift.
  */
-router.put("/:id", async (req, res) => {
+router.put("/:id", requireExpenseDescription, async (req, res) => {
   let reservedGroupId = null;
   let reservedMutationToken = null;
   try {
@@ -627,6 +414,7 @@ router.put("/:id", async (req, res) => {
     const { group } = reservation;
     reservedGroupId = group._id;
     reservedMutationToken = reservation.token;
+    if (!canExploreGroup(req, group)) return res.status(403).json(verificationRequired);
 
     // Re-read after acquiring the group lock so a concurrent mutation cannot
     // leave this request editing a stale snapshot.
@@ -655,20 +443,16 @@ router.put("/:id", async (req, res) => {
 
     const normalized = normalizeExpenseInput(req.body || {}, group, req.user.id);
     if (!normalized.ok) {
+      await releaseGroupMutation(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
       return res.status(normalized.status).json({ message: normalized.message });
     }
+    if (await hasUnverifiedSplitMember(normalized.value.splits, req.user.id)) {
+      await releaseGroupMutation(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
+      return res.status(400).json(unverifiedSplit);
+    }
 
-    const before = {
-      description: expense.description,
-      amount: expense.amount,
-      category: expense.category,
-      splitType: expense.splitType,
-      splits: expense.splits.map((split) => ({
-        user: split.user.toString(),
-        amount: split.amount,
-        percentage: split.percentage,
-      })),
-    };
     const nextFields = {
       description: normalized.value.description,
       amount: normalized.value.amount,
@@ -676,6 +460,15 @@ router.put("/:id", async (req, res) => {
       splitType: normalized.value.splitType,
       splits: normalized.value.splits,
     };
+    const snapshot = ({ description, amount, category, splitType, splits }) => ({
+      description, amount, category, splitType,
+      splits: splits.map(split => ({
+        user: split.user.toString(), amount: split.amount, percentage: split.percentage,
+      })),
+    });
+    const activity = newGroupActivity(req.user.id, "expense_updated", {
+      expenseId: expense._id, before: snapshot(expense), after: snapshot(nextFields),
+    });
 
     const updatedExpense = await Expense.findOneAndUpdate(
       {
@@ -684,8 +477,8 @@ router.put("/:id", async (req, res) => {
         createdAt: expense.createdAt,
         updatedAt: expense.updatedAt,
       },
-      { $set: nextFields },
-      { new: true, runValidators: true },
+      { $set: nextFields, $push: { pendingActivity: activity } },
+      { returnDocument: "after", runValidators: true },
     )
       .populate("paidBy", "name email")
       .populate("splits.user", "name email upiId");
@@ -696,51 +489,12 @@ router.put("/:id", async (req, res) => {
       });
     }
 
-    const after = {
-      description: updatedExpense.description,
-      amount: updatedExpense.amount,
-      category: updatedExpense.category,
-      splitType: updatedExpense.splitType,
-      splits: updatedExpense.splits.map((split) => ({
-        user: split.user?._id?.toString?.() || split.user?.toString?.(),
-        amount: split.amount,
-        percentage: split.percentage,
-      })),
-    };
-    ActivityLog.create({
-      group: updatedExpense.group,
-      actor: req.user.id,
-      type: "expense_updated",
-      meta: { expenseId: updatedExpense._id, before, after },
-    }).catch((error) => console.error("Could not record expense-updated activity:", error));
+    await emitToGroupMembers(updatedExpense.group, "expense_updated", updatedExpense);
 
-    try {
-      getIO()?.to(updatedExpense.group.toString()).emit("expense_updated", updatedExpense);
-    } catch (socketError) {
-      console.warn("Expense update notification could not be delivered:", socketError);
-    }
-
-    // Release the financial mutation lease before recomputing scores for all
-    // old and new participants; score bookkeeping must not serialize group writes.
     await releaseGroupMutation(reservedGroupId, reservedMutationToken);
     reservedGroupId = null;
     reservedMutationToken = null;
-
-    try {
-      const affectedUsers = [
-        updatedExpense.paidBy?._id || updatedExpense.paidBy,
-        ...expense.splits.map((split) => split.user),
-        ...updatedExpense.splits.map((split) => split.user?._id || split.user),
-      ];
-      clearInsightCaches(affectedUsers);
-      await recordTrustScoreSnapshots(
-        affectedUsers,
-        `expense_updated:${updatedExpense._id}:${new Date(updatedExpense.updatedAt).getTime()}`,
-        "A shared expense amount or split was updated"
-      );
-    } catch (cacheError) {
-      console.warn("Expense update Trust Score update could not be completed:", cacheError);
-    }
+    await publishGroupActivity(Expense, updatedExpense, activity);
     return res.json(updatedExpense);
   } catch (error) {
     console.error("Error updating expense:", error);
@@ -800,6 +554,7 @@ router.delete("/:id", async (req, res) => {
     const { group } = reservation;
     reservedGroupId = group._id;
     reservedMutationToken = reservation.token;
+    if (!canExploreGroup(req, group)) return res.status(403).json(verificationRequired);
 
     const now = Date.now();
     const createdAt = new Date(expense.createdAt).getTime();
@@ -818,6 +573,8 @@ router.delete("/:id", async (req, res) => {
       });
     }
 
+    // Preserve queued edits before removing their source document.
+    await syncPendingActivity(Expense, { _id: expense._id, group: expense.group });
     // Delete conditionally so two simultaneous delete requests cannot both
     // report success or create duplicate activity entries.
     const deletedExpense = await Expense.findOneAndDelete({
@@ -840,29 +597,13 @@ router.delete("/:id", async (req, res) => {
       },
     }).catch(error => console.error("Could not record expense-deleted activity:", error));
 
-    try {
-      getIO()?.to(deletedExpense.group.toString()).emit("expense_deleted", { expenseId: deletedExpense._id.toString() });
-    } catch (socketError) {
-      console.warn("Expense deletion notification could not be delivered:", socketError);
-    }
+    await emitToGroupMembers(deletedExpense.group, "expense_deleted", { expenseId: deletedExpense._id.toString() });
 
     // The deletion is committed; release the group mutation lease before
     // score recomputation so other financial writes are not held by bookkeeping.
     await releaseGroupMutation(reservedGroupId, reservedMutationToken);
     reservedGroupId = null;
     reservedMutationToken = null;
-
-    try {
-      const affectedUsers = [deletedExpense.paidBy, ...deletedExpense.splits.map(split => split.user)];
-      clearInsightCaches(affectedUsers);
-      await recordTrustScoreSnapshots(
-        affectedUsers,
-        `expense_deleted:${deletedExpense._id}`,
-        "A shared expense was removed from your group activity"
-      );
-    } catch (cacheError) {
-      console.warn("Expense deletion Trust Score update could not be completed:", cacheError);
-    }
     return res.json({ message: "Expense deleted", expenseId: deletedExpense._id });
   } catch (error) {
     console.error("Error deleting expense:", error);

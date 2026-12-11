@@ -1,19 +1,44 @@
 import express from 'express';
 import mongoose from 'mongoose';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import jwt from 'jsonwebtoken';
 import Expense from '../models/Expense.js';
 import Group from '../models/Group.js';
-import Settlement from '../models/Settlement.js';
+import Settlement, { PENDING_SETTLEMENT_MAX_AGE_MS } from '../models/Settlement.js';
+import PreparedUpiTransfer from '../models/PreparedUpiTransfer.js';
 import SettlementSchedule from '../models/SettlementSchedule.js';
 import User from '../models/User.js';
 import ActivityLog from '../models/ActivityLog.js';
 import protect from '../middleware/auth.js';
-import requireVerified from '../middleware/requireVerified.js';
-import simplifyDebts from '../utils/debtSimplify.js';
+import requireVerified, { canExploreGroup, verificationRequired } from '../middleware/requireVerified.js';
+import { allocateAgedPayments, computeBalances, getAgedDebtByRecipient, getPaymentTransactions } from '../utils/debtSimplify.js';
 import getExpenseSourceIds from "../utils/expenseSourceLinks.js";
-import { getIO } from '../socket.js';
+import { emitToGroupMembers, getIO } from '../socket.js';
 import { reserveGroupMutation, releaseGroupMutation } from '../utils/groupMutation.js';
-const safeEmit = (room, event, payload) => { try { getIO()?.to(room)?.emit(event, payload); } catch { /* ignore */ } };
+import { publishPaymentAlert, publishPaymentRequestClosed } from '../services/notifications.js';
+import { newGroupActivity, publishGroupActivity, syncGroupActivity, syncPendingActivity } from '../services/groupActivity.js';
+import { findRecordedUpiReference, fingerprintUpiCredit, isDuplicateUpiCredit } from '../services/upiCredits.js';
+import { participantId, paymentPair, splitUnconfirmedPayments } from '../utils/expiredPayments.js';
+const safeEmit = emitToGroupMembers;
+const upiIntentAudience = "settl-upi-payment";
+const upiDraftLifetimeSeconds = 7 * 24 * 60 * 60;
+const hashPaymentDetails = details => createHash("sha256").update(JSON.stringify(details)).digest("hex");
+const hashUpiToken = token => createHash("sha256").update(token).digest("hex");
+
+const prepareUpiView = draft => draft ? {
+  to: { _id: draft.recipient, name: draft.recipientName, upiId: draft.upiId },
+  amount: draft.amount,
+  scheduleId: draft.scheduleId,
+  upiIntent: draft.upiIntent,
+  persisted: true,
+  requiresReceipt: draft.expiresAt <= new Date(),
+} : null;
+
+async function findOpenUpiDraft(group, payer) {
+  const draft = await PreparedUpiTransfer.findOne({ group, payer }).lean();
+  if (!draft || await Settlement.exists({ from: payer, idempotencyKey: draft.intentKey })) return null;
+  return draft;
+}
 
 const reserveGroupWrite = async (groupId, userId) => {
   const reservation = await reserveGroupMutation(groupId, userId);
@@ -59,7 +84,7 @@ const completeLinkedSchedule = async (settlement, actorId) => {
   const linkedSchedule = await SettlementSchedule.findOneAndUpdate(
     { paymentSettlement: settlement._id, status: "payment_pending", active: true },
     { $set: { status: "completed", active: false, completedAt: new Date() } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (linkedSchedule) {
     const fromId = settlement.from?._id?.toString?.() || settlement.from?.toString?.();
@@ -82,6 +107,52 @@ const restoreLinkedSchedule = async (settlementId) => SettlementSchedule.updateO
   { paymentSettlement: settlementId, status: "payment_pending", active: true },
   { $set: { status: "accepted", paymentSettlement: null } },
 );
+
+async function repairPaymentScheduleLinks(groupId, actorId, reserveForRead = false) {
+  const filter = { group: groupId, status: "payment_pending", active: true };
+  if (!await SettlementSchedule.exists(filter)) return;
+  const group = reserveForRead ? await reserveGroupWrite(groupId, actorId) : null;
+  if (reserveForRead && !group) return;
+  try {
+    const schedules = await SettlementSchedule.find(filter).lean();
+    for (const schedule of schedules) {
+      const match = { ...filter, _id: schedule._id, paymentSettlement: schedule.paymentSettlement ?? null };
+      const paymentFilter = { group: schedule.group, from: schedule.from, to: schedule.to, amount: schedule.amount };
+      let payment;
+      if (schedule.paymentSettlement) {
+        payment = await Settlement.findOne({
+          _id: schedule.paymentSettlement, group: schedule.group, from: schedule.from, to: schedule.to,
+        });
+        if (payment) continue;
+      } else {
+        // Older writes stored the payment first and filled in the schedule link later.
+        const hash = hashPaymentDetails({
+          groupId: String(schedule.group), from: String(schedule.from), to: String(schedule.to),
+          amountPaise: Math.round(schedule.amount * 100), scheduleId: String(schedule._id),
+        });
+        payment = await Settlement.findOne({
+          ...paymentFilter, idempotencyHash: hash,
+          ...(schedule.updatedAt && { createdAt: { $gte: schedule.updatedAt } }),
+        }).sort({ createdAt: -1, _id: -1 });
+        if (!payment && schedule.updatedAt) {
+          const legacy = await Settlement.find({
+            ...paymentFilter, idempotencyHash: { $exists: false },
+            createdAt: { $gte: schedule.updatedAt }, status: { $in: ["pending", "expired"] },
+          }).limit(2);
+          if (legacy.length === 1) payment = legacy[0];
+        }
+      }
+      if (!payment || ["rejected", "cancelled"].includes(payment.status)) {
+        await SettlementSchedule.updateOne(match, { $set: { status: "accepted", paymentSettlement: null } });
+      } else {
+        await SettlementSchedule.updateOne(match, { $set: { paymentSettlement: payment._id } });
+        if (payment.status === "confirmed") await completeLinkedSchedule(payment, payment.to);
+      }
+    }
+  } finally {
+    if (group) await releaseGroupWrite(group._id, group.$locals.financialMutationToken);
+  }
+}
 const getDateInTimeZone = (timeZone) => {
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -101,37 +172,13 @@ const addDaysToDateOnly = (dateOnly, days) => {
   date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString().slice(0, 10);
 };
-const addMonthsToDateOnly = (dateOnly, months) => {
-  const [year, month, day] = dateOnly.split("-").map(Number);
-  const target = new Date(Date.UTC(year, month - 1 + months, 1));
-  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
-  target.setUTCDate(Math.min(day, lastDay));
-  return target.toISOString().slice(0, 10);
-};
-import { clearInsightCaches, recordTrustScoreSnapshot } from './insights.js';
-
 const router = express.Router();
 
-router.use(protect, requireVerified);
-
-export async function recordScheduleAcceptanceTrustScore(schedule) {
-  const payerId = schedule?.from?._id?.toString?.() || schedule?.from?.toString?.();
-  const scheduleId = schedule?._id?.toString?.();
-  if (!payerId || !scheduleId) return null;
-
-  return recordTrustScoreSnapshot(payerId, {
-    eventId: `schedule_accepted:${scheduleId}`,
-    reason: "Your repayment schedule was accepted by the receiver",
-  }).catch((scoreError) => {
-    console.warn("Schedule-acceptance Trust Score update failed:", scoreError);
-    return null;
-  });
-}
+router.use(protect);
 
 export async function autoExpirePendingSettlements(groupId = null) {
   try {
-    const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-    const thresholdDate = new Date(Date.now() - SEVEN_DAYS_MS);
+    const thresholdDate = new Date(Date.now() - PENDING_SETTLEMENT_MAX_AGE_MS);
 
     const query = {
       status: "pending",
@@ -151,17 +198,10 @@ export async function autoExpirePendingSettlements(groupId = null) {
       const expired = await Settlement.findOneAndUpdate(
         { _id: item._id, status: "pending", createdAt: { $lt: thresholdDate } },
         { $set: { status: "expired" } },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (!expired) continue;
       expiredCount += 1;
-
-      // A payment attempt that expires was never confirmed; restore its
-      // accepted schedule so the payer can retry without renegotiating.
-      await SettlementSchedule.updateOne(
-        { paymentSettlement: expired._id, status: "payment_pending", active: true },
-        { $set: { status: "accepted", paymentSettlement: null } },
-      );
 
       await ActivityLog.create({
         group: expired.group,
@@ -175,11 +215,9 @@ export async function autoExpirePendingSettlements(groupId = null) {
         },
       }).catch(error => console.error("Could not record settlement-expired activity:", error));
 
-      clearInsightCaches([expired.from?.toString(), expired.to?.toString()]);
-      await recordTrustScoreSnapshot(expired.from, {
-        eventId: `settlement_expired:${expired._id}`,
-        reason: "A repayment request expired without receiver confirmation",
-      }).catch((scoreError) => console.warn("Expired-settlement Trust Score update failed:", scoreError));
+      await safeEmit(expired.group, "settlement_undone", {
+        fromId: String(expired.from), toId: String(expired.to),
+      });
     }
     return expiredCount;
   } catch (err) {
@@ -192,12 +230,83 @@ export async function autoExpirePendingSettlements(groupId = null) {
 // ─────────────────────────────────────────────────────────────────────────────
 // GET SIMPLIFIED DEBTS FOR A GROUP
 // ─────────────────────────────────────────────────────────────────────────────
-router.get("/simplify/:groupId", protect, async (req, res) => {
-  try {
-    await autoExpirePendingSettlements(req.params.groupId);
+function getRejectedAttempts(settlements, outgoing, payerId) {
+  const latestByRecipient = new Map();
+  const payerSettlements = settlements
+    .filter(settlement => settlement.from?._id?.toString() === payerId)
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id));
 
-    const group = await Group.findById(req.params.groupId);
-    if (!group) {
+  for (const settlement of payerSettlements) {
+    const recipientId = settlement.to?._id?.toString();
+    const amount = Math.round(settlement.amount * 100);
+    if (settlement.status === "rejected") {
+      // A rejected retry describes the same outstanding balance.
+      latestByRecipient.set(recipientId, { settlement, remainingPaise: amount });
+    } else if (latestByRecipient.has(recipientId) &&
+               (!settlement.status || ["pending", "confirmed"].includes(settlement.status))) {
+      const attempt = latestByRecipient.get(recipientId);
+      attempt.remainingPaise = Math.max(0, attempt.remainingPaise - amount);
+    }
+  }
+
+  return outgoing.flatMap(row => {
+    const attempt = latestByRecipient.get(row.to?._id?.toString());
+    if (!attempt?.remainingPaise) return [];
+    const { settlement, remainingPaise } = attempt;
+    return [{
+      _id: settlement._id,
+      recipientId: row.to._id,
+      recipientName: row.to.name,
+      amount: settlement.amount,
+      outstandingPaise: Math.min(Math.round(row.amount * 100), remainingPaise),
+      recordedAt: settlement.createdAt,
+      upiReference: settlement.upiReference,
+      reason: settlement.rejectionReason,
+    }];
+  });
+}
+
+function getBalanceBreakdown(expenses, confirmedSettlements, transactions, viewerId) {
+  const entries = [
+    ...expenses.map(expense => ({
+      id: expense.id,
+      kind: "expense",
+      title: expense.description,
+      date: expense.createdAt,
+      person: expense.paidBy?.name,
+      changePaise: computeBalances([expense])[viewerId] || 0,
+    })),
+    ...confirmedSettlements.map(payment => {
+      const sent = payment.from?._id?.toString() === viewerId;
+      return {
+        id: payment.id,
+        kind: sent ? "payment_sent" : "payment_received",
+        title: sent ? "Confirmed payment sent" : "Confirmed payment received",
+        date: payment.updatedAt || payment.createdAt,
+        person: (sent ? payment.to : payment.from)?.name,
+        changePaise: computeBalances([], [payment])[viewerId] || 0,
+      };
+    }),
+  ].filter(entry => entry.changePaise)
+    .sort((a, b) => (b.date || 0) - (a.date || 0));
+  const confirmedPaise = entries.reduce((sum, entry) => sum + entry.changePaise, 0);
+  const availablePaise = transactions.reduce((sum, row) => {
+    const amount = Math.round(row.amount * 100);
+    if (row.from?._id?.toString() === viewerId) return sum - amount;
+    if (row.to?._id?.toString() === viewerId) return sum + amount;
+    return sum;
+  }, 0);
+  return { entries, confirmedPaise, pendingAdjustmentPaise: availablePaise - confirmedPaise };
+}
+
+router.get("/simplify/:groupId", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.groupId)) {
+      return res.status(400).json({ message: "Invalid group id" });
+    }
+
+    const group = await Group.findById(req.params.groupId).select("+privateUntilVerified");
+    if (!group || group.isDeleting) {
       return res.status(404).json({ message: "Group not found" });
     }
 
@@ -207,8 +316,12 @@ router.get("/simplify/:groupId", protect, async (req, res) => {
     if (!isMember) {
       return res.status(403).json({ message: "You are not a member of this group" });
     }
+    if (!canExploreGroup(req, group)) return res.status(403).json(verificationRequired);
 
-    const [expenses, allSettlements, scheduleRequests] = await Promise.all([
+    await autoExpirePendingSettlements(group._id);
+    await repairPaymentScheduleLinks(group._id, req.user.id, true);
+    const includeDetails = req.query.breakdown === "1";
+    const [expenses, allSettlements, scheduleRequests, upiDraft] = await Promise.all([
       Expense.find({ group: req.params.groupId })
         .populate("paidBy", "name email upiId")
         .populate("splits.user", "name email upiId"),
@@ -223,6 +336,7 @@ router.get("/simplify/:groupId", protect, async (req, res) => {
         .populate("from", "name email upiId")
         .populate("to", "name email upiId")
         .sort({ dueDate: 1 }),
+      includeDetails ? findOpenUpiDraft(group._id, req.user.id) : null,
     ]);
 
     // Keep date labels consistent with the viewer's calendar without emitting
@@ -244,30 +358,21 @@ router.get("/simplify/:groupId", protect, async (req, res) => {
     // Keep payer-provided UPI references visible only to the two participants.
     // Other group members still receive pending amounts/status for debt context.
     const settlementsForViewer = allSettlements.map((settlement) => {
+      const safeSettlement = settlement.toObject();
+      safeSettlement.status ||= "confirmed";
       const payerId = settlement.from?._id?.toString();
       const receiverId = settlement.to?._id?.toString();
-      if (payerId === req.user.id || receiverId === req.user.id) return settlement;
-
-      const safeSettlement = settlement.toObject();
-      delete safeSettlement.upiReference;
+      if (payerId !== req.user.id && receiverId !== req.user.id) delete safeSettlement.upiReference;
       return safeSettlement;
     });
 
-    // Separate by status (legacy settlements have no status and should be treated as confirmed)
-    const confirmedSettlements = settlementsForViewer.filter((s) => !s.status || s.status === "confirmed");
-    const pendingRequests = settlementsForViewer.filter((s) => s.status === "pending");
+    const confirmedSettlements = settlementsForViewer.filter((s) => s.status === "confirmed");
+    const { pending: pendingRequests, expired: expiredReviews } = splitUnconfirmedPayments(settlementsForViewer);
+    const heldPayments = [...pendingRequests, ...expiredReviews];
+    const expiredAttempts = expiredReviews.filter(payment =>
+      participantId(payment.from) === req.user.id || participantId(payment.to) === req.user.id);
 
-    if (expenses.length === 0) {
-      return res.json({
-        transactions: [],
-        confirmedSettlements,
-        pendingRequests,
-        scheduleRequests: scheduleRequestsWithStatus,
-      });
-    }
-
-    // Only confirmed settlements reduce the remaining debt
-    const rawTransactions = simplifyDebts(expenses, confirmedSettlements);
+    const { confirmedTransactions, payableTransactions } = getPaymentTransactions(expenses, confirmedSettlements, heldPayments);
 
     const members  = group.members.map((m) => m.user.toString());
     const allUsers = await User.find({ _id: { $in: members } }).select(
@@ -277,41 +382,41 @@ router.get("/simplify/:groupId", protect, async (req, res) => {
     const getUserDetails = (userId) =>
       allUsers.find((u) => u._id.toString() === userId);
 
-    const transactions = rawTransactions
-      .map((t) => {
-        const fromUser = getUserDetails(t.from);
-        const toUser   = getUserDetails(t.to);
-        const fromId   = fromUser?._id?.toString();
-        const toId     = toUser?._id?.toString();
+    const transactions = payableTransactions
+      .map(t => ({ from: getUserDetails(t.from), to: getUserDetails(t.to), amount: t.amount }));
 
-        if (!fromId || !toId) {
-          return {
-            from:   fromUser,
-            to:     toUser,
-            amount: t.amount,
-          };
-        }
+    const outgoing = transactions.filter(row => row.from?._id?.toString() === req.user.id && row.to?._id);
+    const rejectedAttempts = getRejectedAttempts(allSettlements, outgoing, req.user.id);
+    const rejectedUnpaidAmount = rejectedAttempts.reduce((total, attempt) => total + attempt.outstandingPaise, 0) / 100;
+    const payableByRecipient = new Map(outgoing.map(row => [String(row.to._id), Math.round(row.amount * 100)]));
+    const rejectedByRecipient = new Map(rejectedAttempts.map(row => [String(row.recipientId), row.outstandingPaise]));
+    const agedEdges = allocateAgedPayments(
+      getAgedDebtByRecipient(expenses, confirmedSettlements, req.user.id),
+      confirmedTransactions.filter(row => row.from === req.user.id),
+    );
+    let agedUnpaidPaise = 0;
+    let agedReminderPaise = 0;
+    for (const { to, totalPaise, agedPaise } of agedEdges) {
+      const payablePaise = payableByRecipient.get(to) || 0;
+      const availableAged = Math.max(0, agedPaise - (totalPaise - payablePaise));
+      agedUnpaidPaise += availableAged;
+      agedReminderPaise += Math.max(0, availableAged - (rejectedByRecipient.get(to) || 0));
+    }
 
-        // Sum up pending settlements from this user to that user
-        const activePendingSum = pendingRequests
-          .filter((p) => p.from?._id?.toString() === fromId && p.to?._id?.toString() === toId)
-          .reduce((sum, p) => sum + p.amount, 0);
-
-        const remainingAmount = Math.max(0, t.amount - activePendingSum);
-
-        return {
-          from:   fromUser,
-          to:     toUser,
-          amount: remainingAmount,
-        };
-      })
-      .filter((t) => t.amount > 0);
-
-    res.json({
+    res.set("Cache-Control", "private, no-store").json({
       transactions,
+      agedUnpaidAmount: agedUnpaidPaise / 100,
+      agedReminderAmount: agedReminderPaise / 100,
+      rejectedUnpaidAmount,
+      rejectedAttempts,
       confirmedSettlements,
       pendingRequests,
+      expiredAttempts,
       scheduleRequests: scheduleRequestsWithStatus,
+      ...(includeDetails && {
+        preparedUpi: prepareUpiView(upiDraft),
+        balanceBreakdown: getBalanceBreakdown(expenses, confirmedSettlements, transactions, req.user.id),
+      }),
     });
   } catch (error) {
     console.error("Error fetching settlements/transactions:", error);
@@ -322,17 +427,20 @@ router.get("/simplify/:groupId", protect, async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // REQUEST SETTLEMENT (payer marks as paid — awaits receiver confirmation)
 // ─────────────────────────────────────────────────────────────────────────────
-router.post("/settle", protect, async (req, res) => {
+const duplicateUpiReference = { message: "This UPI reference is already recorded for a payment between you and this member." };
+const duplicateUpiConfirmation = { message: "A payment with this UPI reference is already confirmed between you and this member." };
+
+async function prepareOrRecordSettlement(req, res, preparingUpi) {
   let reservedGroupId = null;
   let reservedMutationToken = null;
   try {
     const body = req.body || {};
     const { groupId, toUserId, scheduleId } = body;
     const rawIdempotencyKey = req.get("Idempotency-Key");
-    const idempotencyKey = typeof rawIdempotencyKey === "string"
+    let idempotencyKey = typeof rawIdempotencyKey === "string"
       ? rawIdempotencyKey.trim()
       : null;
-    if (idempotencyKey && !/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
+    if (idempotencyKey && (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey) || idempotencyKey.startsWith("upi:"))) {
       return res.status(400).json({ message: "Invalid settlement idempotency key" });
     }
 
@@ -361,20 +469,41 @@ router.post("/settle", protect, async (req, res) => {
     }
 
     const amount = Math.round(Number(body.amount) * 100) / 100;
-    if (!Number.isFinite(body.amount) || amount <= 0 || body.amount !== amount) {
+    if (!Number.isSafeInteger(Math.round(amount * 100)) || amount <= 0 || body.amount !== amount) {
       return res.status(400).json({ message: 'Amount must be positive and have at most two decimal places' });
     }
 
     const amountInPaise = Math.round(amount * 100);
-    const idempotencyHash = idempotencyKey
-      ? createHash("sha256").update(JSON.stringify({
-        groupId: groupId.toString(),
-        from: req.user.id,
-        to: toUserId.toString(),
-        amountPaise: amountInPaise,
-        scheduleId: scheduleId ? scheduleId.toString() : null,
-      })).digest("hex")
-      : null;
+    const paymentDetails = {
+      groupId: String(groupId), from: req.user.id, to: String(toUserId),
+      amountPaise: amountInPaise, scheduleId: scheduleId ? String(scheduleId) : null,
+    };
+    const recordingSentTransfer = body.recordSentTransfer === true;
+    const invalidUpiCheck = { code: "UPI_CHECK_INVALID", message: "This UPI check has expired or does not match the original payment." };
+    let upiIntent;
+    let recoverFromSavedDraft = false;
+    if (body.upiIntent !== undefined) {
+      try {
+        upiIntent = jwt.verify(body.upiIntent, process.env.JWT_SECRET, {
+          audience: upiIntentAudience, algorithms: ["HS256"],
+          // A previously sent transfer can still be recorded after its payment
+          // link expires. The saved draft and bank reference are required below.
+          ignoreExpiration: recordingSentTransfer && !preparingUpi,
+        });
+        if (!upiIntent.persisted && upiIntent.exp * 1000 <= Date.now()) throw new Error();
+        if (Object.entries(paymentDetails).some(([field, value]) => upiIntent[field] !== value)) throw new Error();
+      } catch {
+        if (!recordingSentTransfer || preparingUpi || !upiReference || typeof body.upiIntent !== "string") {
+          return res.status(400).json(invalidUpiCheck);
+        }
+        recoverFromSavedDraft = true;
+        upiIntent = null;
+      }
+      if (upiIntent) idempotencyKey = `upi:${upiIntent.jti}`;
+    }
+    if (recordingSentTransfer && (preparingUpi || (!upiIntent && !recoverFromSavedDraft) || !upiReference)) {
+      return res.status(400).json({ message: "Use the original UPI payment details and enter the bank or UPI reference to record a sent transfer." });
+    }
 
     const group = await reserveGroupWrite(groupId, req.user.id);
     if (!group) {
@@ -392,6 +521,26 @@ router.post("/settle", protect, async (req, res) => {
       return res.status(400).json({ message: 'Settlement recipient must be a member of this group' });
     }
 
+    if (recoverFromSavedDraft) {
+      const draft = await PreparedUpiTransfer.findOne({
+        group: groupId, payer: req.user.id, recipient: toUserId, amount,
+        scheduleId: scheduleId || null, upiIntent: body.upiIntent,
+      }).lean();
+      if (draft) {
+        idempotencyKey = draft.intentKey;
+      } else {
+        const recorded = await Settlement.findOne({
+          group: groupId, from: req.user.id, to: toUserId, amount,
+          preparedUpiTokenHash: hashUpiToken(body.upiIntent), idempotencyHash: hashPaymentDetails(paymentDetails),
+        }).select("idempotencyKey");
+        if (!recorded) return res.status(400).json(invalidUpiCheck);
+        idempotencyKey = recorded.idempotencyKey;
+      }
+      upiIntent = { persisted: true };
+    }
+    const idempotencyHash = idempotencyKey ? hashPaymentDetails(paymentDetails) : null;
+    await repairPaymentScheduleLinks(group._id, req.user.id);
+
     const respondWithExistingSettlement = async (existingSettlement) => {
       if (existingSettlement.idempotencyHash !== idempotencyHash) {
         return res.status(409).json({
@@ -399,16 +548,33 @@ router.post("/settle", protect, async (req, res) => {
           message: "This settlement request key was already used for different payment details.",
         });
       }
-      // Allow a retry to attach its optional UTR if the original attempt did not.
+      if (upiIntent && upiReference && existingSettlement.upiReference &&
+          upiReference.toLowerCase() !== existingSettlement.upiReference.toLowerCase()) {
+        return res.status(409).json({ message: "This transfer was already recorded with a different bank or UPI reference." });
+      }
+      // An older payment may have been recorded before a reference was required.
       if (upiReference && !existingSettlement.upiReference) {
+        if (await findRecordedUpiReference({
+          from: req.user.id, to: toUserId, upiReference,
+          status: { $in: ["pending", "confirmed", "expired"] }, exclude: existingSettlement._id,
+        })) return res.status(409).json(duplicateUpiReference);
+        const isConfirmed = !existingSettlement.status || existingSettlement.status === "confirmed";
         await Settlement.updateOne(
           { _id: existingSettlement._id, from: req.user.id, upiReference: null },
-          { $set: { upiReference } },
+          { $set: {
+            upiReference,
+            ...(isConfirmed && { upiCreditFingerprint: fingerprintUpiCredit(req.user.id, toUserId, upiReference) }),
+          } },
         );
       }
       const replayed = await Settlement.findById(existingSettlement._id)
         .populate("from", "name email upiId")
         .populate("to", "name email upiId");
+      if (upiIntent?.persisted) {
+        await PreparedUpiTransfer.deleteOne({ group: groupId, payer: req.user.id, intentKey: idempotencyKey });
+      }
+      await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
       return res.status(200).json(replayed || existingSettlement);
     };
 
@@ -418,9 +584,29 @@ router.post("/settle", protect, async (req, res) => {
       const existingSettlement = await Settlement.findOne({
         from: req.user.id,
         idempotencyKey,
-      });
+      }).lean();
       if (existingSettlement) {
+        if (preparingUpi) {
+          return res.status(409).json({ message: "This transfer was already recorded. Check Settle Up before paying again." });
+        }
         return await respondWithExistingSettlement(existingSettlement);
+      }
+    }
+
+    if (!preparingUpi && upiIntent && !upiReference) {
+      return res.status(400).json({
+        code: "UPI_REFERENCE_REQUIRED",
+        message: "Enter the bank or UPI reference from the completed transfer.",
+      });
+    }
+
+    if (upiIntent?.persisted || preparingUpi) {
+      const draft = await findOpenUpiDraft(groupId, req.user.id);
+      if (upiIntent?.persisted && draft?.upiIntent !== body.upiIntent) {
+        return res.status(409).json({ message: "This prepared transfer was discarded or expired. Check Settle Up for current transfers." });
+      }
+      if (preparingUpi && draft && draft.upiIntent !== body.upiIntent) {
+        return res.status(409).json({ code: "UPI_DRAFT_EXISTS", message: "A prepared transfer already exists. Return to Settle Up to review it before preparing another." });
       }
     }
 
@@ -432,16 +618,35 @@ router.post("/settle", protect, async (req, res) => {
       Settlement.find({ group: groupId }),
     ]);
 
+    const { pending, expired } = splitUnconfirmedPayments(allSettlements);
+    const pair = `${req.user.id}:${toUserId}`;
+    if (expired.some(payment => paymentPair(payment) === pair)) {
+      await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
+      return res.status(409).json({ message: "Review the previous transfer before recording another payment." });
+    }
+
+    const recipient = preparingUpi || (upiIntent && !recordingSentTransfer)
+      ? await User.findById(toUserId).select("name upiId").lean()
+      : null;
+    if ((preparingUpi || (upiIntent && !recordingSentTransfer)) &&
+        (!recipient?.upiId || (upiIntent && upiIntent.upiId !== recipient.upiId))) {
+      return res.status(409).json({
+        code: "UPI_PAYMENT_CHANGED",
+        message: "The recipient’s UPI ID is unavailable or has changed. Check the original transfer before paying again.",
+      });
+    }
     const confirmedSettlements = allSettlements.filter(s => !s.status || s.status === 'confirmed');
-    const pendingBetweenUs = allSettlements.filter(
-      s => s.status === 'pending' && s.from?.toString() === req.user.id && s.to?.toString() === toUserId
-    );
+    const { confirmedTransactions, payableTransactions } = getPaymentTransactions(expenses, confirmedSettlements, [...pending, ...expired]);
+    const debtEdge = confirmedTransactions.find(t => paymentPair(t) === pair);
 
-    const simplified = simplifyDebts(expenses, confirmedSettlements);
-    const debtEdge = simplified.find(t => t.from === req.user.id && t.to === toUserId);
+    const payableEdge = payableTransactions.find(t => paymentPair(t) === pair);
+    if (upiIntent && !preparingUpi && !recordingSentTransfer && amountInPaise > Math.round((payableEdge?.amount || 0) * 100)) {
+      return res.status(409).json({ code: "UPI_PAYMENT_CHANGED", message: "The payable balance changed. If the transfer already went through, record the original receipt." });
+    }
 
-    if (!debtEdge || debtEdge.amount <= 0) {
-      const myEdge = simplified.find(t => t.from === req.user.id && t.amount > 0);
+    if (!recordingSentTransfer && !debtEdge) {
+      const myEdge = payableTransactions.find(t => t.from === req.user.id);
       if (myEdge) {
         const intendedUser = group.members.find(m => m.user.toString() === myEdge.to);
         const intendedUserObj = intendedUser ? await User.findById(myEdge.to).select("name").lean() : null;
@@ -451,26 +656,26 @@ router.post("/settle", protect, async (req, res) => {
       return res.status(400).json({ message: 'Invalid settlement direction: you do not owe money in this group' });
     }
 
-    const otherPendingSum = pendingBetweenUs.reduce((sum, s) => sum + Math.round(s.amount * 100), 0);
-    const edgeAmountPaise = Math.round(debtEdge.amount * 100);
-    const maxAllowedPaise = edgeAmountPaise - otherPendingSum;
-
-    if (amountInPaise > maxAllowedPaise || maxAllowedPaise <= 0) {
+    if (!recordingSentTransfer && amountInPaise > Math.round(debtEdge.amount * 100)) {
       return res.status(400).json({ message: 'Settlement amount exceeds the outstanding debt to this member' });
     }
 
-    // Block only if there's already an active (pending) settlement
-    const existing = await Settlement.findOne({
-      group: groupId,
-      from: req.user.id,
-      to: toUserId,
-      status: 'pending',
-    });
-
-    if (existing) {
+    if (pending.some(payment => paymentPair(payment) === pair)) {
       return res.status(400).json({
         message: 'Settlement request already sent. Waiting for receiver to confirm.',
       });
+    }
+
+    if (!recordingSentTransfer && amountInPaise > Math.round((payableEdge?.amount || 0) * 100)) {
+      await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
+      return res.status(409).json({ message: "Part of this balance is tied to a payment awaiting confirmation or review. Check Settle Up before paying again." });
+    }
+
+    if (!preparingUpi && upiReference && await findRecordedUpiReference({
+      from: req.user.id, to: toUserId, upiReference, status: { $in: ["pending", "confirmed", "expired"] },
+    })) {
+      return res.status(409).json(duplicateUpiReference);
     }
 
     const activeSchedule = await SettlementSchedule.findOne({
@@ -479,34 +684,53 @@ router.post("/settle", protect, async (req, res) => {
       to: toUserId,
       active: true,
     });
-    if (activeSchedule && activeSchedule.status === "proposed") {
+    if (!recordingSentTransfer && activeSchedule?.status === "proposed") {
       return res.status(409).json({
         message: "This payment schedule is awaiting the receiver's response. Cancel it before making an immediate payment.",
       });
     }
-    if (activeSchedule && activeSchedule.status === "accepted" && !scheduleId) {
+    if (!recordingSentTransfer && activeSchedule?.status === "accepted" && !scheduleId) {
       return res.status(409).json({
         message: "Use the accepted payment schedule to record this payment.",
       });
     }
-    if (activeSchedule && scheduleId && activeSchedule._id.toString() !== String(scheduleId)) {
-      return res.status(409).json({ message: "The active payment schedule does not match this payment." });
+    const matchingSchedule = scheduleId && activeSchedule?._id.toString() === String(scheduleId)
+      && activeSchedule.status === "accepted";
+    const matchingScheduleAmount = matchingSchedule && Math.round(activeSchedule.amount * 100) === amountInPaise;
+    if (scheduleId && !recordingSentTransfer && !matchingScheduleAmount) {
+      if (!matchingSchedule) {
+        return res.status(409).json({ message: "This payment schedule is not available for payment." });
+      }
+      return res.status(400).json({
+        message: "Payment amount must exactly match the accepted schedule amount. Update or cancel the schedule first.",
+      });
+    }
+
+    if (preparingUpi) {
+      const intentId = upiIntent?.jti ?? randomUUID();
+      const exp = upiIntent?.exp ?? Math.floor(Date.now() / 1000) + upiDraftLifetimeSeconds;
+      const intent = upiIntent?.persisted ? body.upiIntent : jwt.sign({
+        ...paymentDetails, upiId: recipient.upiId, persisted: true, exp,
+      }, process.env.JWT_SECRET, { audience: upiIntentAudience, algorithm: "HS256", jwtid: intentId });
+      const draft = await PreparedUpiTransfer.findOneAndUpdate({ group: groupId, payer: req.user.id }, {
+        $set: {
+          recipient: toUserId, recipientName: recipient.name, upiId: recipient.upiId,
+          amount, scheduleId: scheduleId || null, expiresAt: new Date(exp * 1000),
+          intentKey: `upi:${intentId}`, upiIntent: intent,
+        },
+      }, { upsert: true, returnDocument: "after" });
+      await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+      reservedGroupId = null;
+      return res.set("Cache-Control", "no-store").json(prepareUpiView(draft));
     }
 
     let linkedSchedule = null;
-    if (scheduleId) {
-      if (!activeSchedule || activeSchedule._id.toString() !== String(scheduleId) || activeSchedule.status !== "accepted") {
-        return res.status(409).json({ message: "This payment schedule is not available for payment." });
-      }
-      if (Math.round(activeSchedule.amount * 100) !== amountInPaise) {
-        return res.status(400).json({
-          message: "Payment amount must exactly match the accepted schedule amount. Update or cancel the schedule first.",
-        });
-      }
+    const settlementId = new mongoose.Types.ObjectId();
+    if (matchingScheduleAmount) {
       linkedSchedule = await SettlementSchedule.findOneAndUpdate(
         { _id: scheduleId, group: groupId, from: req.user.id, to: toUserId, status: "accepted", active: true },
-        { $set: { status: "payment_pending" } },
-        { new: true },
+        { $set: { status: "payment_pending", paymentSettlement: settlementId } },
+        { returnDocument: "after" },
       );
       if (!linkedSchedule) {
         return res.status(409).json({ message: "This payment schedule has already been used or changed." });
@@ -517,44 +741,33 @@ router.post("/settle", protect, async (req, res) => {
     let settlement;
     try {
       settlement = await Settlement.create({
+        _id: settlementId,
         group: groupId,
         from: req.user.id,
         to: toUserId,
         amount,
         status: "pending",
+        requestAlertPending: new Date(),
         dueDate: defaultDueDate,
         upiReference,
         // Preserve the accepted schedule's ledger snapshot and include any
         // additional group ledger rows present when this payment is recorded.
         sourceExpenseIds: [...new Set([
-          ...(scheduleId && Array.isArray(activeSchedule?.sourceExpenseIds)
+          ...(linkedSchedule && Array.isArray(activeSchedule?.sourceExpenseIds)
             ? activeSchedule.sourceExpenseIds
             : []),
           ...getExpenseSourceIds(expenses),
         ].map((expenseId) => expenseId.toString()))],
         ...(idempotencyKey ? { idempotencyKey, idempotencyHash } : {}),
+        ...(upiIntent?.persisted && { preparedUpiTokenHash: hashUpiToken(body.upiIntent) }),
       });
-      if (linkedSchedule) {
-        linkedSchedule.paymentSettlement = settlement._id;
-        await linkedSchedule.save();
-      }
     } catch (createError) {
-      // If the settlement row was created but linking the schedule failed,
-      // remove that uncommitted pending row before restoring the agreement.
-      if (settlement?._id) {
-        await Settlement.deleteOne({ _id: settlement._id, status: "pending" });
-      }
-      if (linkedSchedule) {
-        await SettlementSchedule.updateOne(
-          { _id: linkedSchedule._id, status: "payment_pending", paymentSettlement: null },
-          { $set: { status: "accepted" } },
-        );
-      }
+      if (linkedSchedule && !await Settlement.exists({ _id: settlementId })) await restoreLinkedSchedule(settlementId);
       if (idempotencyKey && createError.code === 11000) {
         const existingSettlement = await Settlement.findOne({
           from: req.user.id,
           idempotencyKey,
-        });
+        }).lean();
         if (existingSettlement) {
           return await respondWithExistingSettlement(existingSettlement);
         }
@@ -565,35 +778,32 @@ router.post("/settle", protect, async (req, res) => {
     const populated = await Settlement.findById(settlement._id)
       .populate("from", "name email upiId")
       .populate("to", "name email upiId");
+    if (upiIntent?.persisted) {
+      await PreparedUpiTransfer.deleteOne({ group: groupId, payer: req.user.id, intentKey: idempotencyKey })
+        .catch(error => console.error("Could not clear a recorded UPI draft:", error.message));
+    }
 
     // Broadcast status only; participants fetch their own view for the UPI reference.
     const settlementEvent = populated.toObject();
     delete settlementEvent.upiReference;
-    safeEmit(groupId, 'settlement_requested', settlementEvent);
+    await safeEmit(groupId, 'settlement_requested', settlementEvent);
 
     // Log activity
     ActivityLog.create({
       group: groupId,
       actor: req.user.id,
       type: 'settlement_requested',
-      meta: { amount, toName: populated.to?.name, toId: toUserId },
+      meta: { amount, toName: populated.to?.name, toId: toUserId, ...(recordingSentTransfer && { recordedAfterChange: true }) },
     }).catch(error => console.error("Could not record settlement-requested activity:", error));
 
-    // Release the financial write lease before recording the separate score
-    // checkpoint. The HTTP response must never expose a successful payment
-    // while its group remains locked by post-write Trust Score bookkeeping.
+    // Release the financial write lease before returning the successful payment.
     await releaseGroupWrite(reservedGroupId, reservedMutationToken);
     reservedGroupId = null;
 
-    // Bust the payer's cached trust score — a new pending settlement
-    // changes their repayment-reliability picture immediately.
-    clearInsightCaches([req.user.id]);
-    await recordTrustScoreSnapshot(req.user.id, {
-      eventId: `settlement_requested:${settlement._id}`,
-      reason: "You initiated a repayment and are waiting for the receiver to confirm it",
-    }).catch((scoreError) => console.warn("Settlement-request Trust Score update failed:", scoreError));
+    await publishPaymentAlert(settlement, "payment");
     res.status(201).json(populated);
   } catch (error) {
+    if (isDuplicateUpiCredit(error)) return res.status(409).json(duplicateUpiReference);
     console.error("Error creating settlement request:", error);
     if (error?.code === 11000) {
       return res.status(409).json({ message: "Settlement request already sent. Waiting for receiver to confirm." });
@@ -611,16 +821,42 @@ router.post("/settle", protect, async (req, res) => {
       }
     }
   }
+}
+
+router.post("/prepare-upi", requireVerified, (req, res) => prepareOrRecordSettlement(req, res, true));
+router.delete("/prepare-upi/:groupId", requireVerified, async (req, res) => {
+  const { groupId } = req.params;
+  const { upiIntent } = req.body || {};
+  if (!mongoose.isObjectIdOrHexString(groupId) || typeof upiIntent !== "string") {
+    return res.status(400).json({ message: "A group and prepared transfer are required." });
+  }
+  try {
+    const group = await reserveGroupWrite(groupId, req.user.id);
+    if (!group) {
+      const failure = await groupWriteFailure(groupId, req.user.id);
+      return res.status(failure.status).json({ message: failure.message });
+    }
+    try {
+      await PreparedUpiTransfer.deleteOne({ group: group._id, payer: req.user.id, upiIntent });
+    } finally {
+      await releaseGroupWrite(group._id, group.$locals.financialMutationToken);
+    }
+    return res.sendStatus(204);
+  } catch (error) {
+    console.error("Error discarding a prepared transfer:", error.message);
+    return res.status(500).json({ message: "Could not discard the prepared transfer." });
+  }
 });
+router.post("/settle", requireVerified, (req, res) => prepareOrRecordSettlement(req, res, false));
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CONFIRM SETTLEMENT (receiver confirms they received the payment)
 // ─────────────────────────────────────────────────────────────────────────────
-router.post("/confirm", protect, async (req, res) => {
+router.post("/confirm", requireVerified, async (req, res) => {
   let reservedGroupId = null;
   let reservedMutationToken = null;
   try {
-    const { groupId, settlementId } = req.body || {};
+    const { groupId, settlementId, reviewExpired } = req.body || {};
     if (!mongoose.isValidObjectId(groupId) || !mongoose.isValidObjectId(settlementId)) {
       return res.status(400).json({ message: "Invalid group or settlement id" });
     }
@@ -633,26 +869,57 @@ router.post("/confirm", protect, async (req, res) => {
     reservedGroupId = group._id;
     reservedMutationToken = group.$locals.financialMutationToken;
 
-    // Expire overdue requests before a receiver can confirm them. A retry
-    // below is scoped to this exact settlement, never another payment by
-    // the same payer in the same group.
+    await repairPaymentScheduleLinks(group._id, req.user.id);
     await autoExpirePendingSettlements(groupId);
 
     const targetSettlement = await Settlement.findOne({
       _id: settlementId,
       group: groupId,
       to: req.user.id,
-    }).select("from");
+    }).select("from amount status upiReference").populate("from", "name").lean();
     if (!targetSettlement) {
       return res.status(404).json({ message: "Settlement request not found for this receiver" });
     }
 
-    const fromUserId = targetSettlement.from.toString();
+    const fromUserId = participantId(targetSettlement.from);
     const payerIsMember = group.members.some(member => member.user.toString() === fromUserId);
     if (!payerIsMember) {
       return res.status(400).json({ message: "Both users must still be members of this group" });
     }
 
+    const expired = targetSettlement.status === "expired";
+    if (expired) {
+      if (reviewExpired !== true) {
+        await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+        reservedGroupId = null;
+        return res.status(409).json({ message: "This request is no longer pending. Open Settle Up to review the original transfer." });
+      }
+      const latest = await Settlement.findOne({ group: groupId, from: fromUserId, to: req.user.id })
+        .sort({ createdAt: -1, _id: -1 }).select("_id").lean();
+      if (String(latest?._id) !== String(settlementId)) {
+        await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+        reservedGroupId = null;
+        return res.status(409).json({ message: "A newer payment attempt exists. Check that attempt and the confirmed payments in the Group Statement." });
+      }
+      // Confirm the original transfer amount even if the current debt has changed.
+      // The ledger applies the full receipt and carries any surplus into the balance.
+    }
+
+    const { upiReference } = targetSettlement;
+    if ((expired || targetSettlement.status === "pending") && upiReference) {
+      const duplicate = await findRecordedUpiReference({
+        from: fromUserId, to: req.user.id, upiReference, status: "confirmed", exclude: settlementId,
+      });
+      if (duplicate) {
+        await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+        reservedGroupId = null;
+        return res.status(409).json(duplicateUpiConfirmation);
+      }
+    }
+
+    const activity = newGroupActivity(req.user.id, "settlement_confirmed", {
+      amount: targetSettlement.amount, fromName: targetSettlement.from?.name, fromId: targetSettlement.from?._id,
+    });
     // Compare-and-set prevents confirm, reject, cancel, or expiry from
     // overwriting one another. Repeating a completed confirmation returns
     // the same record and cannot confirm a later request from this payer.
@@ -662,11 +929,19 @@ router.post("/confirm", protect, async (req, res) => {
         group: groupId,
         from: fromUserId,
         to: req.user.id,
-        status: "pending",
+        status: expired ? "expired" : "pending",
       },
-      { $set: { status: "confirmed" } },
-      { new: true },
-    );
+      {
+        $set: {
+          status: "confirmed",
+          confirmationAlertPending: activity.createdAt,
+          ...(upiReference && { upiCreditFingerprint: fingerprintUpiCredit(fromUserId, req.user.id, upiReference) }),
+        },
+        $unset: { requestAlertPending: 1 },
+        $push: { pendingActivity: activity },
+      },
+      { returnDocument: "after" },
+    ).select("+confirmationAlertPending");
 
     if (!settlement) {
       const current = await Settlement.findOne({
@@ -681,11 +956,11 @@ router.post("/confirm", protect, async (req, res) => {
         // Repair the linked schedule if the previous request stopped after
         // confirming the settlement but before completing the schedule.
         await completeLinkedSchedule(current, req.user.id);
-        clearInsightCaches([fromUserId]);
-        await recordTrustScoreSnapshot(fromUserId, {
-          eventId: `settlement_confirmed:${current._id}`,
-          reason: "The receiver confirmed your repayment",
-        }).catch((scoreError) => console.warn("Settlement-confirmation Trust Score update failed:", scoreError));
+        await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+        reservedGroupId = null;
+        await syncPendingActivity(Settlement, { _id: current._id, group: current.group }).catch(error =>
+          console.error("Could not recover confirmation activity:", error.message));
+        await publishPaymentRequestClosed(current);
         return res.json(current);
       }
       return res.status(409).json({ message: "This settlement is no longer pending and cannot be confirmed" });
@@ -700,21 +975,17 @@ router.post("/confirm", protect, async (req, res) => {
     // Keep payer-provided references out of group-wide socket broadcasts.
     const settlementEvent = populated.toObject();
     delete settlementEvent.upiReference;
-    safeEmit(groupId, "settlement_done", settlementEvent);
-    await ActivityLog.create({
-      group: groupId,
-      actor: req.user.id,
-      type: "settlement_confirmed",
-      meta: { amount: settlement.amount, fromName: populated.from?.name, fromId: populated.from?._id },
-    }).catch(error => console.error("Could not record settlement-confirmed activity:", error));
-
-    clearInsightCaches([fromUserId]);
-    await recordTrustScoreSnapshot(fromUserId, {
-      eventId: `settlement_confirmed:${settlement._id}`,
-      reason: "The receiver confirmed your repayment",
-    }).catch((scoreError) => console.warn("Settlement-confirmation Trust Score update failed:", scoreError));
+    await safeEmit(groupId, "settlement_done", settlementEvent);
+    await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
+    await Promise.all([
+      publishGroupActivity(Settlement, settlement, activity),
+      publishPaymentRequestClosed(settlement),
+      publishPaymentAlert(settlement, "confirmed"),
+    ]);
     return res.json(populated);
   } catch (error) {
+    if (isDuplicateUpiCredit(error)) return res.status(409).json(duplicateUpiConfirmation);
     console.error("Error confirming settlement:", error);
     return res.status(500).json({ message: "Internal server error" });
   } finally {
@@ -734,8 +1005,18 @@ router.post("/confirm", protect, async (req, res) => {
 const handlePayerCancel = async (req, res) => {
   let reservedGroupId = null;
   let reservedMutationToken = null;
+  const finishCancellation = async (settlement) => {
+    await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
+    await publishPaymentRequestClosed(settlement);
+    await safeEmit(settlement.group, "settlement_undone", {
+      fromId: req.user.id,
+      toId: settlement.to.toString(),
+    });
+    return res.json({ message: "Settlement request cancelled successfully", settlement });
+  };
   try {
-    const { groupId, settlementId } = req.body || {};
+    const { groupId, settlementId, reviewExpired } = req.body || {};
     if (!mongoose.isValidObjectId(groupId) || !mongoose.isValidObjectId(settlementId)) {
       return res.status(400).json({ message: "Invalid group or settlement id" });
     }
@@ -748,6 +1029,7 @@ const handlePayerCancel = async (req, res) => {
     reservedGroupId = group._id;
     reservedMutationToken = group.$locals.financialMutationToken;
 
+    await repairPaymentScheduleLinks(group._id, req.user.id);
     await autoExpirePendingSettlements(groupId);
     const targetSettlement = await Settlement.findOne({
       _id: settlementId,
@@ -762,10 +1044,10 @@ const handlePayerCancel = async (req, res) => {
         _id: settlementId,
         group: groupId,
         from: req.user.id,
-        status: "pending",
+        status: reviewExpired === true ? "expired" : "pending",
       },
-      { $set: { status: "cancelled" } },
-      { new: true },
+      { $set: { status: "cancelled" }, $unset: { requestAlertPending: 1 } },
+      { returnDocument: "after" },
     );
 
     if (!settlement) {
@@ -776,12 +1058,7 @@ const handlePayerCancel = async (req, res) => {
       });
       if (current?.status === "cancelled") {
         await restoreLinkedSchedule(current._id);
-        clearInsightCaches([req.user.id, current.to?.toString()]);
-        await recordTrustScoreSnapshot(req.user.id, {
-          eventId: `settlement_cancelled:${current._id}`,
-          reason: "You cancelled the repayment request",
-        }).catch((scoreError) => console.warn("Settlement-cancellation Trust Score update failed:", scoreError));
-        return res.json({ message: "Settlement request cancelled successfully", settlement: current });
+        return await finishCancellation(current);
       }
       return res.status(409).json({ message: "This settlement is no longer pending and cannot be cancelled" });
     }
@@ -795,17 +1072,7 @@ const handlePayerCancel = async (req, res) => {
       meta: { amount: settlement.amount, toId: settlement.to },
     }).catch(error => console.error("Could not record settlement-cancelled activity:", error));
 
-    safeEmit(groupId, "settlement_undone", {
-      fromId: req.user.id,
-      toId: settlement.to.toString(),
-    });
-    clearInsightCaches([req.user.id, settlement.to.toString()]);
-    await recordTrustScoreSnapshot(req.user.id, {
-      eventId: `settlement_cancelled:${settlement._id}`,
-      reason: "You cancelled the repayment request",
-    }).catch((scoreError) => console.warn("Settlement-cancellation Trust Score update failed:", scoreError));
-
-    return res.json({ message: "Settlement request cancelled successfully", settlement });
+    return await finishCancellation(settlement);
   } catch (error) {
     console.error("Error cancelling settlement request:", error);
     return res.status(500).json({ message: "Internal server error" });
@@ -820,17 +1087,17 @@ const handlePayerCancel = async (req, res) => {
   }
 };
 
-router.delete("/settle", protect, handlePayerCancel);
-router.post("/cancel", protect, handlePayerCancel);
+router.delete("/settle", requireVerified, handlePayerCancel);
+router.post("/cancel", requireVerified, handlePayerCancel);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // REJECT SETTLEMENT REQUEST (receiver only, only while still pending)
 // ─────────────────────────────────────────────────────────────────────────────
-router.post("/reject", protect, async (req, res) => {
+router.post("/reject", requireVerified, async (req, res) => {
   let reservedGroupId = null;
   let reservedMutationToken = null;
   try {
-    const { groupId, settlementId, reason } = req.body || {};
+    const { groupId, settlementId, reason, reviewExpired } = req.body || {};
     if (!mongoose.isValidObjectId(groupId) || !mongoose.isValidObjectId(settlementId)) {
       return res.status(400).json({ message: "Invalid group or settlement id" });
     }
@@ -843,6 +1110,7 @@ router.post("/reject", protect, async (req, res) => {
     reservedGroupId = group._id;
     reservedMutationToken = group.$locals.financialMutationToken;
 
+    await repairPaymentScheduleLinks(group._id, req.user.id);
     await autoExpirePendingSettlements(groupId);
     const targetSettlement = await Settlement.findOne({
       _id: settlementId,
@@ -865,15 +1133,16 @@ router.post("/reject", protect, async (req, res) => {
         group: groupId,
         from: fromUserId,
         to: req.user.id,
-        status: "pending",
+        status: reviewExpired === true ? "expired" : "pending",
       },
       {
         $set: {
           status: "rejected",
           rejectionReason: String(reason || "Payment not received or amount mismatch").slice(0, 240),
         },
+        $unset: { requestAlertPending: 1 },
       },
-      { new: true },
+      { returnDocument: "after" },
     ).populate("from", "name");
 
     if (!settlement) {
@@ -885,11 +1154,9 @@ router.post("/reject", protect, async (req, res) => {
       }).populate("from", "name");
       if (current?.status === "rejected") {
         await restoreLinkedSchedule(current._id);
-        clearInsightCaches([fromUserId, req.user.id]);
-        await recordTrustScoreSnapshot(fromUserId, {
-          eventId: `settlement_rejected:${current._id}`,
-          reason: "The receiver rejected your repayment because the payment could not be verified",
-        }).catch((scoreError) => console.warn("Settlement-rejection Trust Score update failed:", scoreError));
+        await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+        reservedGroupId = null;
+        await publishPaymentRequestClosed(current);
         return res.json({ message: "Settlement request rejected", settlement: current });
       }
       return res.status(409).json({ message: "This settlement is no longer pending and cannot be rejected" });
@@ -897,10 +1164,6 @@ router.post("/reject", protect, async (req, res) => {
 
     await restoreLinkedSchedule(settlement._id);
 
-    safeEmit(groupId, "settlement_undone", {
-      fromId: fromUserId,
-      toId: req.user.id,
-    });
     await ActivityLog.create({
       group: groupId,
       actor: req.user.id,
@@ -913,11 +1176,13 @@ router.post("/reject", protect, async (req, res) => {
       },
     }).catch(error => console.error("Could not record settlement-rejected activity:", error));
 
-    clearInsightCaches([fromUserId, req.user.id]);
-    await recordTrustScoreSnapshot(fromUserId, {
-      eventId: `settlement_rejected:${settlement._id}`,
-      reason: "The receiver rejected your repayment because the payment could not be verified",
-    }).catch((scoreError) => console.warn("Settlement-rejection Trust Score update failed:", scoreError));
+    await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
+    await publishPaymentRequestClosed(settlement);
+    await safeEmit(groupId, "settlement_undone", {
+      fromId: fromUserId,
+      toId: req.user.id,
+    });
     return res.json({ message: "Settlement request rejected", settlement });
   } catch (error) {
     console.error("Error rejecting settlement request:", error);
@@ -933,17 +1198,17 @@ router.post("/reject", protect, async (req, res) => {
   }
 });
 
-
 // ─────────────────────────────────────────────────────────────────────────────
 // PAYMENT SCHEDULES (a future repayment agreement; does not clear debt)
 // ─────────────────────────────────────────────────────────────────────────────
-router.get("/schedules/:groupId", async (req, res) => {
+router.get("/schedules/:groupId", requireVerified, async (req, res) => {
   try {
     const group = await Group.findById(req.params.groupId);
     if (!group) return res.status(404).json({ message: "Group not found" });
     const isMember = group.members.some((member) => member.user?.toString() === req.user.id);
     if (!isMember) return res.status(403).json({ message: "You are not a member of this group" });
 
+    await repairPaymentScheduleLinks(group._id, req.user.id, true);
     const schedules = await SettlementSchedule.find({
       group: req.params.groupId,
       active: true,
@@ -971,208 +1236,11 @@ router.get("/schedules/:groupId", async (req, res) => {
   }
 });
 
-router.post("/schedule", async (req, res) => {
-  let reservedGroupId = null;
-  let reservedMutationToken = null;
-  try {
-    const body = req.body || {};
-    const { groupId, toUserId, dueDate } = body;
-    const rawIdempotencyKey = req.get("Idempotency-Key");
-    const idempotencyKey = typeof rawIdempotencyKey === "string"
-      ? rawIdempotencyKey.trim()
-      : null;
-    if (idempotencyKey && !/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
-      return res.status(400).json({ message: "Invalid payment schedule idempotency key" });
-    }
-    const amount = Number(body.amount);
-    if (!groupId || !toUserId || body.amount === undefined) {
-      return res.status(400).json({ message: "groupId, toUserId and amount are required" });
-    }
-    if (!mongoose.isValidObjectId(groupId) || !mongoose.isValidObjectId(toUserId)) {
-      return res.status(400).json({ message: "Invalid group or recipient id" });
-    }
-    if (!Number.isFinite(amount) || amount <= 0 || Math.round(amount * 100) !== amount * 100) {
-      return res.status(400).json({ message: "Amount must be positive and have at most two decimal places" });
-    }
-
-    const group = await reserveGroupWrite(groupId, req.user.id);
-    if (!group) {
-      const failure = await groupWriteFailure(groupId, req.user.id);
-      return res.status(failure.status).json({ message: failure.message });
-    }
-    reservedGroupId = group._id;
-    reservedMutationToken = group.$locals.financialMutationToken;
-
-    const isDefaultDueDate = dueDate === undefined || dueDate === null || dueDate === "";
-    const requestedTimeZone = typeof body.timeZone === "string" && body.timeZone.trim()
-      ? body.timeZone.trim()
-      : "UTC";
-    if (requestedTimeZone.length > 64) {
-      return res.status(400).json({ message: "Please provide a valid timezone" });
-    }
-    try {
-      new Intl.DateTimeFormat("en-US", { timeZone: requestedTimeZone });
-    } catch {
-      return res.status(400).json({ message: "Please provide a valid timezone" });
-    }
-    const today = getDateInTimeZone(requestedTimeZone);
-    const resolvedDueDate = isDefaultDueDate ? addDaysToDateOnly(today, 15) : dueDate;
-    if (typeof resolvedDueDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(resolvedDueDate)) {
-      return res.status(400).json({ message: "Due date must use YYYY-MM-DD format" });
-    }
-    const parsedDueDate = new Date(`${resolvedDueDate}T12:00:00.000Z`);
-    if (Number.isNaN(parsedDueDate.getTime()) || parsedDueDate.toISOString().slice(0, 10) !== resolvedDueDate) {
-      return res.status(400).json({ message: "Please provide a valid calendar date" });
-    }
-    const requestedDate = isDefaultDueDate ? null : resolvedDueDate;
-    const idempotencyHash = idempotencyKey
-      ? createHash("sha256").update(JSON.stringify({
-        groupId: groupId.toString(),
-        from: req.user.id,
-        to: toUserId.toString(),
-        amountPaise: Math.round(amount * 100),
-        dueDate: requestedDate,
-        timeZone: requestedDate === null ? requestedTimeZone : null,
-      })).digest("hex")
-      : null;
-
-    if (toUserId === req.user.id) {
-      return res.status(400).json({ message: "You cannot schedule a payment to yourself" });
-    }
-    const recipientIsMember = group.members.some((member) => member.user?.toString() === toUserId);
-    if (!recipientIsMember) {
-      return res.status(400).json({ message: "Schedule recipient must be a member of this group" });
-    }
-
-    const respondWithExistingSchedule = async (existingSchedule) => {
-      if (existingSchedule.idempotencyHash !== idempotencyHash) {
-        return res.status(409).json({
-          code: "IDEMPOTENCY_KEY_REUSED",
-          message: "This payment schedule request key was already used for different details.",
-        });
-      }
-      const replayed = await SettlementSchedule.findById(existingSchedule._id)
-        .populate("from", "name email upiId")
-        .populate("to", "name email upiId");
-      return res.status(200).json(replayed || existingSchedule);
-    };
-
-    // Replay the original proposal before checking for an active proposal or
-    // current debt: later acceptance/cancellation and new expenses must not
-    // turn an uncertain retry into a second schedule or a false conflict.
-    if (idempotencyKey) {
-      const previousSchedule = await SettlementSchedule.findOne({
-        from: req.user.id,
-        idempotencyKey,
-      });
-      if (previousSchedule) {
-        return await respondWithExistingSchedule(previousSchedule);
-      }
-    }
-
-    // Validate the date range only for a new proposal. A matching idempotent
-    // retry must still replay its original schedule after the due date passes.
-    if (resolvedDueDate < today) {
-      return res.status(400).json({ message: "Due date cannot be in the past" });
-    }
-    const maxDueDate = addMonthsToDateOnly(today, 3);
-    if (!isDefaultDueDate && resolvedDueDate > maxDueDate) {
-      return res.status(400).json({ message: "Choose a repayment date within the next three calendar months" });
-    }
-
-    const [existingPayment, existingSchedule] = await Promise.all([
-      Settlement.findOne({
-        group: groupId, from: req.user.id, to: toUserId, status: "pending",
-      }),
-      SettlementSchedule.findOne({
-        group: groupId, from: req.user.id, to: toUserId, active: true,
-      }),
-    ]);
-    if (existingPayment) {
-      return res.status(409).json({ message: "A payment is already awaiting confirmation for this member" });
-    }
-    if (existingSchedule) {
-      return res.status(409).json({ message: "An active payment schedule already exists for this member" });
-    }
-
-    const [expenses, allSettlements] = await Promise.all([
-      Expense.find({ group: groupId }),
-      Settlement.find({ group: groupId }),
-    ]);
-    const confirmedSettlements = allSettlements.filter((item) => !item.status || item.status === "confirmed");
-    const pendingBetweenUs = allSettlements.filter(
-      (item) => item.status === "pending" && item.from?.toString() === req.user.id && item.to?.toString() === toUserId,
-    );
-    const debtEdge = simplifyDebts(expenses, confirmedSettlements)
-      .find((item) => item.from === req.user.id && item.to === toUserId);
-    if (!debtEdge || debtEdge.amount <= 0) {
-      return res.status(400).json({ message: "You do not currently owe this member in the group's simplified balances" });
-    }
-
-    const pendingPaise = pendingBetweenUs.reduce((sum, item) => sum + Math.round(item.amount * 100), 0);
-    const availablePaise = Math.round(debtEdge.amount * 100) - pendingPaise;
-    const requestedPaise = Math.round(amount * 100);
-    if (requestedPaise > availablePaise || availablePaise <= 0) {
-      return res.status(400).json({ message: "Schedule amount exceeds the outstanding debt available to this member" });
-    }
-
-    let schedule;
-    try {
-      schedule = await SettlementSchedule.create({
-        group: groupId, from: req.user.id, to: toUserId, amount,
-        dueDate: parsedDueDate,
-        timeZone: requestedTimeZone,
-        isDefaultDueDate,
-        status: "proposed",
-        active: true,
-        sourceExpenseIds: getExpenseSourceIds(expenses),
-        ...(idempotencyKey ? { idempotencyKey, idempotencyHash } : {}),
-      });
-    } catch (createError) {
-      if (idempotencyKey && createError?.code === 11000) {
-        const previousSchedule = await SettlementSchedule.findOne({
-          from: req.user.id,
-          idempotencyKey,
-        });
-        if (previousSchedule) {
-          return await respondWithExistingSchedule(previousSchedule);
-        }
-      }
-      throw createError;
-    }
-    const populated = await SettlementSchedule.findById(schedule._id)
-      .populate("from", "name email upiId")
-      .populate("to", "name email upiId");
-
-    safeEmitSchedule(populated, "schedule_proposed");
-    ActivityLog.create({
-      group: groupId, actor: req.user.id, type: "schedule_proposed",
-      meta: { amount, fromId: req.user.id, toId: toUserId, dueDate: resolvedDueDate },
-    }).catch(error => console.error("Could not record schedule-proposed activity:", error));
-    await releaseGroupWrite(reservedGroupId, reservedMutationToken);
-    reservedGroupId = null;
-    res.status(201).json(populated);
-  } catch (error) {
-    if (error?.code === 11000) {
-      return res.status(409).json({ message: "An active payment schedule already exists for this member" });
-    }
-    console.error("Error creating payment schedule:", error);
-    if (error.name === "CastError" || error.name === "ValidationError") {
-      return res.status(400).json({ message: "Please check the payment schedule details and try again" });
-    }
-    return res.status(500).json({ message: "We could not create this payment schedule. Please try again." });
-  } finally {
-    if (reservedGroupId) {
-      try {
-        await releaseGroupWrite(reservedGroupId, reservedMutationToken);
-      } catch (releaseError) {
-        console.error("Could not release schedule group write reservation:", releaseError);
-      }
-    }
-  }
+router.post("/schedule", requireVerified, (_req, res) => {
+  res.status(410).json({ message: "New payment proposals have been retired. Use Remind me to pay in Settle Up." });
 });
 
-router.post("/schedule/:scheduleId/respond", async (req, res) => {
+router.post("/schedule/:scheduleId/respond", requireVerified, async (req, res) => {
   let reservedGroupId = null;
   let reservedMutationToken = null;
   try {
@@ -1211,22 +1279,20 @@ router.post("/schedule/:scheduleId/respond", async (req, res) => {
     const schedule = await SettlementSchedule.findOneAndUpdate(
       { _id: proposedSchedule._id, to: req.user.id, status: "proposed", active: true },
       update,
-      { new: true },
+      { returnDocument: "after" },
     ).populate("from to", "name email upiId");
     if (!schedule) {
       return res.status(404).json({ message: "No proposed payment schedule found for you to respond to" });
     }
 
-    clearInsightCaches([schedule.from?._id?.toString?.() || schedule.from?.toString?.(), schedule.to?._id?.toString?.() || schedule.to?.toString?.()]);
-    if (action === "accept") {
-      await recordScheduleAcceptanceTrustScore(schedule);
-    }
     safeEmitSchedule(schedule, action === "accept" ? "schedule_accepted" : "schedule_rejected");
     await ActivityLog.create({
       group: schedule.group, actor: req.user.id,
       type: action === "accept" ? "schedule_accepted" : "schedule_rejected",
       meta: { amount: schedule.amount, fromId: schedule.from?._id?.toString(), toId: schedule.to?._id?.toString(), dueDate: schedule.dueDate.toISOString().slice(0, 10) },
     }).catch(error => console.error("Could not record schedule-response activity:", error));
+    await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
     return res.json(schedule);
   } catch (error) {
     console.error("Error responding to payment schedule:", error);
@@ -1242,7 +1308,7 @@ router.post("/schedule/:scheduleId/respond", async (req, res) => {
   }
 });
 
-router.post("/schedule/:scheduleId/cancel", async (req, res) => {
+router.post("/schedule/:scheduleId/cancel", requireVerified, async (req, res) => {
   let reservedGroupId = null;
   let reservedMutationToken = null;
   try {
@@ -1263,7 +1329,7 @@ router.post("/schedule/:scheduleId/cancel", async (req, res) => {
       cancellableSchedule.dueDate.toISOString().slice(0, 10) < getDateInTimeZone(cancellableSchedule.timeZone)
     ) {
       return res.status(409).json({
-        message: "An overdue repayment schedule cannot be cancelled. Record the payment so the Trust Score penalty can be cleared.",
+        message: "An overdue repayment schedule cannot be cancelled. Record the payment once it has been sent.",
       });
     }
 
@@ -1284,21 +1350,17 @@ router.post("/schedule/:scheduleId/cancel", async (req, res) => {
     const schedule = await SettlementSchedule.findOneAndUpdate(
       { _id: cancellableSchedule._id, active: true, status: { $in: ["proposed", "accepted"] } },
       { $set: { status: "cancelled", active: false, respondedAt: new Date() } },
-      { new: true },
+      { returnDocument: "after" },
     ).populate("from to", "name email upiId");
     if (!schedule) return res.status(404).json({ message: "No cancellable payment schedule found" });
 
-    const payerId = schedule.from?._id?.toString?.() || schedule.from?.toString?.();
-    clearInsightCaches([payerId, schedule.to?._id?.toString?.() || schedule.to?.toString?.()]);
-    await recordTrustScoreSnapshot(payerId, {
-      eventId: `schedule_cancelled:${schedule._id}`,
-      reason: "An accepted repayment deadline was cancelled",
-    }).catch((scoreError) => console.warn("Schedule-cancellation Trust Score update failed:", scoreError));
     safeEmitSchedule(schedule, "schedule_cancelled");
     await ActivityLog.create({
       group: schedule.group, actor: req.user.id, type: "schedule_cancelled",
       meta: { amount: schedule.amount, fromId: schedule.from?._id?.toString(), toId: schedule.to?._id?.toString() },
     }).catch(error => console.error("Could not record schedule-cancelled activity:", error));
+    await releaseGroupWrite(reservedGroupId, reservedMutationToken);
+    reservedGroupId = null;
     return res.json(schedule);
   } catch (error) {
     console.error("Error cancelling payment schedule:", error);
@@ -1317,17 +1379,21 @@ router.post("/schedule/:scheduleId/cancel", async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // GET ACTIVITY LOG FOR A GROUP
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/group/:groupId/activity', protect, async (req, res) => {
+router.get('/group/:groupId/activity', async (req, res) => {
   try {
     const { groupId } = req.params;
     const limit = Math.min(parseInt(req.query.limit) || 30, 100);
     const skip  = parseInt(req.query.skip) || 0;
 
-    const group = await Group.findById(groupId);
+    const group = await Group.findById(groupId).select("+privateUntilVerified");
     if (!group) return res.status(404).json({ message: 'Group not found' });
 
     const isMember = group.members.some(m => m.user.toString() === req.user.id);
     if (!isMember) return res.status(403).json({ message: 'Not a member of this group' });
+    if (!canExploreGroup(req, group)) return res.status(403).json(verificationRequired);
+    if (group.isDeleting) return res.status(409).json({ message: "Activity is unavailable while this group is being deleted." });
+
+    await syncGroupActivity(group._id);
 
     const scheduleActivityTypes = [
       "schedule_proposed",
@@ -1350,16 +1416,22 @@ router.get('/group/:groupId/activity', protect, async (req, res) => {
         },
       ],
     };
+    if (req.query.view === "important") {
+      activityVisibilityQuery.type = { $ne: "expense_added" };
+    }
 
     const [logs, total] = await Promise.all([
       ActivityLog.find(activityVisibilityQuery)
         .populate('actor', 'name email')
-        .sort({ createdAt: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
         .limit(limit),
       ActivityLog.countDocuments(activityVisibilityQuery),
     ]);
 
+    if (!await Group.exists({ _id: group._id, "members.user": req.user.id, isDeleting: { $ne: true } })) {
+      return res.status(409).json({ message: "Activity is unavailable because the group changed." });
+    }
     res.json({ logs, total, hasMore: skip + limit < total });
   } catch (error) {
     console.error("Error fetching activity log:", error);

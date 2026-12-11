@@ -31,7 +31,6 @@ jobs:
       MONGO_URI: mongodb://127.0.0.1:27017/settl_dev
       MONGO_URI_TEST: mongodb://127.0.0.1:27017/settl_test
       JWT_SECRET: ci-only-test-secret
-      GEMINI_API_KEY: ci-placeholder-key
       NODE_ENV: test
       RATE_LIMIT_STORE: memory
     steps:
