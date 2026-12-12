@@ -105,7 +105,7 @@ function createAccountMailTransport() {
   const user = smtpHost ? process.env.SMTP_USER : sender;
   const pass = smtpHost ? process.env.SMTP_PASSWORD : process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "");
   const port = Number(process.env.SMTP_PORT || 587);
-  if (!sender || !user || !pass || (smtpHost && ![465, 587].includes(port))) {
+  if (!sender || !user || !pass || (smtpHost && ![465, 587, 2525].includes(port))) {
     throw Object.assign(new Error("Account email sender configuration is incomplete."), { code: "MAIL_CONFIG" });
   }
   const transporter = nodemailer.createTransport({
