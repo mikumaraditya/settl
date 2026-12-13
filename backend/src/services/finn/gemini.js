@@ -1,4 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const finnConfigured = () => Boolean(process.env.GEMINI_API_KEY?.trim());
 const modelName = () => process.env.FINN_MODEL?.trim() || "gemini-3.5-flash-lite";
@@ -26,7 +27,38 @@ export async function generateFinnReply({ contents, tools, knowledge, callTool, 
   return streamFinnReply({ sdk, model: modelName(), contents, tools, knowledge, callTool, onDelta, signal });
 }
 
-export async function streamFinnReply({ sdk, model, contents, tools, knowledge = "", callTool, onDelta, signal }) {
+export async function streamFinnReply(options) {
+  let progress = false;
+  const attempt = () => streamFinnAttempt({
+    ...options,
+    onDelta(text) {
+      progress = true;
+      options.onDelta(text);
+    },
+    callTool(name, args) {
+      progress = true;
+      return options.callTool(name, args);
+    },
+  });
+  for (let attemptNumber = 1; ; attemptNumber++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (options.signal.aborted) throw error;
+      const status = error?.status ?? error?.statusCode;
+      const retry = attemptNumber === 1 && !progress && [500, 502, 503, 504].includes(status);
+      // SDK errors can include request details. Log only the numeric status.
+      console.warn("Finn Gemini attempt failed.", {
+        status: Number.isInteger(status) && status >= 400 && status <= 599 ? status : null,
+        retry,
+      });
+      if (!retry) throw error;
+      await delay(250, undefined, { signal: options.signal });
+    }
+  }
+}
+
+async function streamFinnAttempt({ sdk, model, contents, tools, knowledge = "", callTool, onDelta, signal }) {
   let usedCalls = 0;
   let answer = "";
   const systemInstruction = knowledge ? instruction + "\n\nRelevant lessons from the reviewed Finn library:\n" + knowledge : instruction;
