@@ -8,7 +8,7 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "lint": "eslint .",
-    "test": "node --test test/rateLimitStore.test.mjs test/expenseRoutes.test.mjs test/groupRoutes.test.mjs test/authRoutes.test.mjs test/settlementSchedules.test.mjs && node test/settlementsRoutes.test.mjs && node test/settlementsValidation.test.mjs && node --test test/messagesRoutes.test.mjs test/notificationsRoutes.test.mjs && node --test test/proxyConfiguration.test.mjs && node --test test/mvpCoreJourney.test.mjs && npm run test:finn",
+    "test": "node --test test/emailService.test.mjs test/rateLimitStore.test.mjs test/expenseRoutes.test.mjs test/groupRoutes.test.mjs test/authRoutes.test.mjs test/settlementSchedules.test.mjs && node test/settlementsRoutes.test.mjs && node test/settlementsValidation.test.mjs && node --test test/messagesRoutes.test.mjs test/notificationsRoutes.test.mjs && node --test test/proxyConfiguration.test.mjs && node --test test/mvpCoreJourney.test.mjs && npm run test:finn",
     "test:finn": "node --test test/finnCalculators.test.mjs test/finnMentor.test.mjs test/finnRoutes.test.mjs",
     "check": "npm run lint && npm run test"
   },

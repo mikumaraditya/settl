@@ -99,7 +99,65 @@ export function sendVerificationEmail(email, name, url) {
   return sendAccountEmail(email, buildVerificationEmail(name, url));
 }
 
+function createBrevoTransport(apiKey, email, name) {
+  async function request(path, payload) {
+    const signal = AbortSignal.timeout(8_000);
+    let response;
+    try {
+      response = await fetch(`https://api.brevo.com/v3/${path}`, {
+        method: payload ? "POST" : "GET",
+        headers: { "api-key": apiKey, "Content-Type": "application/json" },
+        body: payload ? JSON.stringify(payload) : undefined,
+        redirect: "error",
+        signal,
+      });
+    } catch {
+      // Delivery is uncertain after a network failure. Keep any issued link valid.
+      throw Object.assign(new Error("Brevo request failed."), {
+        code: signal.aborted ? "BREVO_TIMEOUT" : "BREVO_NETWORK",
+      });
+    }
+    if (!response.ok || payload) await response.body?.cancel().catch(() => {});
+    if (!response.ok) {
+      throw Object.assign(new Error("Brevo rejected the request."), {
+        code: "BREVO_HTTP", status: response.status,
+      });
+    }
+    return response;
+  }
+
+  return {
+    async verify() {
+      const response = await request("senders");
+      const { senders } = await response.json().catch(() => ({}));
+      if (!Array.isArray(senders) || !senders.some(sender =>
+        sender.active === true && sender.email?.toLowerCase() === email.toLowerCase())) {
+        throw new Error("Brevo sender is unavailable.");
+      }
+    },
+    async send(to, { subject, text, html }) {
+      const logo = new URL("/favicon.png", process.env.FRONTEND_URL || "http://localhost:5173");
+      await request("smtp/email", {
+        sender: { email, name },
+        to: [{ email: to }],
+        subject,
+        textContent: text,
+        htmlContent: html.replace('src="cid:settl-mark"', `src="${escapeHtml(logo.href)}"`),
+      });
+    },
+  };
+}
+
 function createAccountMailTransport() {
+  const apiKey = process.env.BREVO_API_KEY?.trim();
+  const brevoSender = process.env.BREVO_SENDER_EMAIL?.trim();
+  const brevoName = process.env.BREVO_SENDER_NAME?.trim();
+  if (apiKey || brevoSender || brevoName) {
+    if (!apiKey || !brevoSender) {
+      throw Object.assign(new Error("Brevo sender configuration is incomplete."), { code: "MAIL_CONFIG" });
+    }
+    return createBrevoTransport(apiKey, brevoSender, brevoName || "Settl");
+  }
   const smtpHost = process.env.SMTP_HOST?.trim();
   const sender = (smtpHost ? process.env.MAIL_FROM : process.env.GMAIL_USER)?.trim();
   const user = smtpHost ? process.env.SMTP_USER : sender;
@@ -115,17 +173,32 @@ function createAccountMailTransport() {
     greetingTimeout: 8_000,
     socketTimeout: 12_000,
   });
-  return { sender, transporter };
+  return {
+    verify: () => transporter.verify(),
+    send: (to, message) => transporter.sendMail({
+      from: { name: "Settl", address: sender },
+      to,
+      attachments: [{
+        filename: "settl-mark.png",
+        path: fileURLToPath(new URL("./settl-mark.png", import.meta.url)),
+        cid: "settl-mark",
+        contentDisposition: "inline",
+      }],
+      ...message,
+    }),
+  };
 }
 
 const failedToConnect = error => error?.command === "CONN"
   && ["ECONNECTION", "ETIMEDOUT", "EDNS", "ESOCKET"].includes(error.code);
 
 export const isTemporaryMailFailure = error => (error?.responseCode >= 400 && error.responseCode < 500)
+  || (error?.code === "BREVO_HTTP" && (error.status === 429 || error.status >= 500))
   || failedToConnect(error);
 
 export function wasAccountEmailRejected(error) {
   return (error?.responseCode >= 400 && error.responseCode < 600) || failedToConnect(error)
+    || (error?.code === "BREVO_HTTP" && error.status >= 400 && error.status < 500 && error.status !== 408)
     || ["EAUTH", "MAIL_CONFIG"].includes(error?.code);
 }
 
@@ -138,8 +211,7 @@ export function isAccountMailAvailable() {
   senderCheckExpiresAt = Infinity;
   senderCheck = (async () => {
     try {
-      const { transporter } = createAccountMailTransport();
-      await transporter.verify();
+      await createAccountMailTransport().verify();
       return true;
     } catch {
       console.warn("Account email sender check failed.");
@@ -154,17 +226,5 @@ export function isAccountMailAvailable() {
 
 async function sendAccountEmail(toEmail, message) {
   if (process.env.NODE_ENV === "test" && /@(?:example|test)\.com$/i.test(toEmail)) return;
-  const { sender, transporter } = createAccountMailTransport();
-
-  await transporter.sendMail({
-    from: { name: "Settl", address: sender },
-    to: toEmail,
-    attachments: [{
-      filename: "settl-mark.png",
-      path: fileURLToPath(new URL("./settl-mark.png", import.meta.url)),
-      cid: "settl-mark",
-      contentDisposition: "inline",
-    }],
-    ...message,
-  });
+  await createAccountMailTransport().send(toEmail, message);
 }
