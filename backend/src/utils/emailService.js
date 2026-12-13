@@ -136,7 +136,7 @@ function createBrevoTransport(apiKey, email, name) {
       }
     },
     async send(to, { subject, text, html }) {
-      const logo = new URL("/favicon.png", process.env.FRONTEND_URL || "http://localhost:5173");
+      const logo = new URL("/settl-email-mark.png", process.env.FRONTEND_URL || "http://localhost:5173");
       await request("smtp/email", {
         sender: { email, name },
         to: [{ email: to }],

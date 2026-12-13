@@ -53,7 +53,7 @@ test("uses Brevo for signup and resend verification and for password reset", asy
     assert.ok(message.textContent.includes(link));
     assert.ok(message.htmlContent.includes(`href="${link}"`));
     assert.ok(message.htmlContent.includes("&lt;Member&gt;"));
-    assert.ok(message.htmlContent.includes(`src="${site}/favicon.png"`));
+    assert.ok(message.htmlContent.includes(`src="${site}/settl-email-mark.png"`));
   }
 });
 
