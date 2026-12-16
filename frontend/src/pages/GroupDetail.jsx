@@ -282,6 +282,7 @@ function GroupDetailPage({ id }) {
   const addExpenseRequestInFlightRef = useRef(false)
   const deleteExpenseRequestInFlightRef = useRef(false)
   const deleteGroupRequestInFlightRef = useRef(false)
+  const groupDeletedRef = useRef(false)
   const addMemberRequestInFlightRef = useRef(false)
   const removeMemberRequestInFlightRef = useRef(false)
   const leaveGroupRequestInFlightRef = useRef(false)
@@ -307,6 +308,7 @@ function GroupDetailPage({ id }) {
 
   // ── Data fetching ─────────────────────────────────────────────────────────────
   const fetchData = async () => {
+    if (groupDeletedRef.current) return
     setLoading(true)
     setGroupLoadError('')
     try {
@@ -371,6 +373,7 @@ function GroupDetailPage({ id }) {
   }
 
   const fetchSettlements = async () => {
+    if (groupDeletedRef.current) return
     const request = ++balanceRequestRef.current
     setLoadingSettlements(true)
     setSettlementLoadError('')
@@ -600,6 +603,7 @@ function GroupDetailPage({ id }) {
     setDeleteError('')
     try {
       await axios.delete(`/groups/${id}`, { params: deletionRecovery ? { resume: 1 } : undefined })
+      groupDeletedRef.current = true
       navigate('/groups', { replace: true })
     } catch (err) {
       setDeleteError(err.response?.data?.message || 'We could not delete this group. Refresh and try again.')
@@ -608,6 +612,7 @@ function GroupDetailPage({ id }) {
         setShowDeleteGroup(false)
         setGroup(null)
       } else if (deletionRecovery && err.response?.status === 404) {
+        groupDeletedRef.current = true
         navigate('/groups', { replace: true })
       } else if (deletionRecovery && err.response?.data?.code === 'DELETION_NOT_PENDING') {
         await fetchData()
@@ -677,6 +682,7 @@ function GroupDetailPage({ id }) {
 
   useEffect(() => {
     const refresh = () => {
+      if (groupDeletedRef.current) return
       void fetchData()
       void fetchSettlements()
     }
@@ -718,9 +724,13 @@ function GroupDetailPage({ id }) {
       else refresh()
     })
     socket.on('group_deletion_started', ({ groupId }) => {
-      if (String(groupId) === id) refresh()
+      if (String(groupId) !== id || deleteGroupRequestInFlightRef.current || groupDeletedRef.current) return
+      refresh()
     })
-    socket.on('group_deleted', () => navigate('/groups'))
+    socket.on('group_deleted', () => {
+      groupDeletedRef.current = true
+      navigate('/groups')
+    })
     socket.connect()
     joinGroup(id)
     return () => {
