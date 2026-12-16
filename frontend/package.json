@@ -7,6 +7,7 @@
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "lint": "eslint .",
+    "test": "node --test test/*.test.mjs",
     "check": "npm run lint && npm run build",
     "preview": "vite preview --host 0.0.0.0"
   },
