@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="Settl — Split expenses in paise. Simplify debts. Settle via UPI.">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#091316"/>
+      <stop offset="55%" stop-color="#0d2125"/>
+      <stop offset="100%" stop-color="#092922"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="15%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#00885f" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#00885f" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="90%" cy="25%" r="40%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" fill="#e4f6ed" fill-opacity="0.06"/>
+    </pattern>
+    <g id="settl-loop">
+      <path fill="#12515a" d="M301 142a102 102 0 0 1 92 147l-35-35a57 57 0 1 0-95 33l39 36 21-18c10 9 19 19 25 32l-26 22a33 33 0 0 1-43 0l-47-44a102 102 0 0 1 69-173Z"/>
+      <path fill="#00885f" d="M301 142c-44 12-68 44-68 82 0 26 11 45 30 63l39 36-8 7c-13 13-32 15-47-1l-15-14a102 102 0 0 1 69-173Z"/>
+    </g>
+  </defs>
+
+  <rect width="1200" height="300" rx="18" fill="url(#bg)"/>
+  <rect width="1200" height="300" rx="18" fill="url(#grid)"/>
+  <rect width="1200" height="300" rx="18" fill="url(#glowLeft)"/>
+  <rect width="1200" height="300" rx="18" fill="url(#glowRight)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="17.25" fill="none" stroke="#1f4948" stroke-width="1.5"/>
+
+  <!-- Minimalist decorative arcs on right -->
+  <circle cx="1095" cy="150" r="140" fill="none" stroke="#00885f" stroke-opacity="0.14" stroke-width="1"/>
+  <circle cx="1095" cy="150" r="92" fill="none" stroke="#34d399" stroke-opacity="0.12" stroke-width="1" stroke-dasharray="4 6"/>
+
+  <!-- Settl Brand Mark: exact 144x144 box at x=84..228, y=78..222 -->
+  <g transform="translate(84, 78) scale(0.4) translate(-121, -118)">
+    <rect x="121" y="118" width="360" height="360" rx="94" fill="#e4f6ed" stroke="#34d399" stroke-opacity="0.35" stroke-width="4"/>
+    <use href="#settl-loop"/>
+    <use href="#settl-loop" transform="rotate(180 301 298)"/>
+  </g>
+
+  <!-- Typography starting at x=280 (52px clear of the icon) -->
+  <text x="280" y="130" fill="#f0fdf7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="60" font-weight="700" letter-spacing="-1.5">Settl</text>
+  <text x="280" y="168" fill="#a7d7c5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="400">Split expenses in paise. Simplify debts. Settle via UPI.</text>
+
+  <!-- Minimalist Pill Tags -->
+  <g transform="translate(280, 194)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="500">
+    <rect x="0" y="0" width="104" height="30" rx="15" fill="#102c2b" stroke="#1e564d" stroke-width="1"/>
+    <text x="52" y="19.5" text-anchor="middle" fill="#6ee7b7">React 19</text>
+
+    <rect x="116" y="0" width="138" height="30" rx="15" fill="#102c2b" stroke="#1e564d" stroke-width="1"/>
+    <text x="185" y="19.5" text-anchor="middle" fill="#6ee7b7">Node · Express</text>
+
+    <rect x="266" y="0" width="104" height="30" rx="15" fill="#102c2b" stroke="#1e564d" stroke-width="1"/>
+    <text x="318" y="19.5" text-anchor="middle" fill="#6ee7b7">MongoDB</text>
+
+    <rect x="382" y="0" width="112" height="30" rx="15" fill="#102c2b" stroke="#1e564d" stroke-width="1"/>
+    <text x="438" y="19.5" text-anchor="middle" fill="#6ee7b7">Socket.IO</text>
+
+    <rect x="506" y="0" width="114" height="30" rx="15" fill="#102c2b" stroke="#1e564d" stroke-width="1"/>
+    <text x="563" y="19.5" text-anchor="middle" fill="#6ee7b7">Gemini AI</text>
+  </g>
+</svg>

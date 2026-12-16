@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://settl-zeta.vercel.app/">
-  <img src="docs/banner.svg" alt="Settl — Split expenses in paise. Simplify debts greedily. Settle via UPI." width="100%" />
+  <img src="docs/settl-banner.svg" alt="Settl — Split expenses in paise. Simplify debts. Settle via UPI." width="100%" />
 </a>
 
 <br />
@@ -122,7 +122,7 @@ settl/
 │   │   └── services/        # accountEmail, groupActivity, notifications, settlementReminderWorker, upiCredits, finn/
 │   └── test/                # API integration, business-rule, and Finn test suites
 ├── docs/
-│   ├── banner.svg           # Minimalist README header banner
+│   ├── settl-banner.svg     # Minimalist README header banner
 │   └── screenshots/         # Light & dark mode UI screenshots
 └── frontend/
     ├── src/
