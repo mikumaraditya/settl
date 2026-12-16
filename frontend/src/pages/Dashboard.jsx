@@ -6,6 +6,7 @@ import { Skeleton, SkeletonRows } from '../components/LoadingSkeleton'
 import { useAuth } from '../context/AuthContext'
 import { useNotifications } from '../context/NotificationContext'
 import { profileLink } from '../utils/profileFlow'
+import { getDashboardReminder } from '../utils/accountReminders'
 import './Dashboard.css'
 
 const inr = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0, maximumFractionDigits: 2 })
@@ -25,23 +26,28 @@ function BalanceAmount({ children, loading, available, main = false }) {
   )
 }
 
-function EmailReminder({ userId }) {
-  const storageKey = `settl:verify-later:${userId}`
-  const [dismissed, setDismissed] = useState(() => {
-    try { return Number(localStorage.getItem(storageKey)) > Date.now() } catch { return false }
+function AccountReminder({ user }) {
+  const storageKey = `settl:profile-reminders:${user._id}`
+  const [dismissedUntil, setDismissedUntil] = useState(() => {
+    try {
+      const value = JSON.parse(localStorage.getItem(storageKey) || '{}')
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+    } catch { return {} }
   })
-  if (dismissed) return null
+  const reminder = getDashboardReminder(user, dismissedUntil)
+  if (!reminder) return null
   return (
-    <div className="dashboard-notice dashboard-notice-verification">
-      <DashboardIcon>mark_email_unread</DashboardIcon>
+    <div className={`dashboard-notice dashboard-notice-reminder dashboard-notice-${reminder.id}`}>
+      <DashboardIcon>{reminder.icon}</DashboardIcon>
       <div>
-        <strong>Verify your email</strong>
-        <p>Secure account recovery and show group members that the email belongs to you.</p>
+        <strong>{reminder.title}</strong>
+        <p>{reminder.description}</p>
       </div>
-      <Link className="dashboard-link" to={profileLink('verification', '/dashboard')}>Verify in Profile</Link>
+      <Link className="dashboard-link" to={profileLink(reminder.section, '/dashboard')}>{reminder.action}</Link>
       <button type="button" className="dashboard-link" onClick={() => {
-        try { localStorage.setItem(storageKey, String(Date.now() + 7 * 86_400_000)) } catch { /* Storage is optional. */ }
-        setDismissed(true)
+        const next = { ...dismissedUntil, [reminder.id]: Date.now() + 7 * 86_400_000 }
+        try { localStorage.setItem(storageKey, JSON.stringify(next)) } catch { /* Storage is optional. */ }
+        setDismissedUntil(next)
       }}>Later</button>
     </div>
   )
@@ -186,7 +192,7 @@ export default function Dashboard() {
           </Link>
         </header>
 
-        {!user.isEmailVerified && (overviewLoading || balanceSummaryAvailable) && <EmailReminder key={userId} userId={userId} />}
+        <AccountReminder key={userId} user={user} />
 
         {!overviewLoading && !balanceSummaryAvailable && (
           <div className="dashboard-notice" role="alert">

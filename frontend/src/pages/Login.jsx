@@ -38,7 +38,7 @@ export default function Login() {
   return (
     <AuthEntryLayout
       title={googleLink ? 'Link your Google account' : 'Sign in to Settl'}
-      description={googleLink ? 'Enter your existing Settl password once to link this Google account.' : 'Pick up where you left off with your groups.'}
+      description={googleLink ? 'Link Google for faster sign-in. Enter your Settl password once to confirm it’s your account.' : 'Pick up where you left off with your groups.'}
       footer={<>New to Settl? <Link to="/register">Create an account</Link></>}
     >
       {!googleLink && (

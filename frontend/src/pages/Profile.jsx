@@ -176,9 +176,9 @@ export default function Profile() {
           </span>
         </section>
 
-        <div className="profile-grid">
+        <div className={`profile-grid${user.isEmailVerified ? '' : ' profile-grid-unverified'}`}>
           {!user.isEmailVerified && (
-            <section id="profile-verification" tabIndex={-1} className="profile-card" aria-labelledby="profile-verification-heading">
+            <section id="profile-verification" tabIndex={-1} className="profile-card profile-verification" aria-labelledby="profile-verification-heading">
               <header className="profile-card-header">
                 <span className="profile-tile"><ProfileIcon>mark_email_unread</ProfileIcon></span>
                 <h2 id="profile-verification-heading">Verify your email</h2>
@@ -216,13 +216,14 @@ export default function Profile() {
             </form>
           </section>
 
-          <section id="profile-google" tabIndex={-1} className="profile-card" aria-labelledby="profile-google-heading">
+          <section id="profile-google" tabIndex={-1} className="profile-card profile-google" aria-labelledby="profile-google-heading">
             <header className="profile-card-header">
               <span className="profile-tile"><ProfileIcon>link</ProfileIcon></span>
               <h2 id="profile-google-heading">Google sign-in</h2>
             </header>
-            <p className="profile-hint">{user.googleLinked ? 'Your Google account is linked.' :
-              'Link Google as another way to sign in. Use the same verified email address.'}</p>
+            <p className="profile-hint">{user.googleLinked
+              ? 'Google is linked, so you can sign in faster. Your Settl password still works too.'
+              : 'Optional: link Google for faster sign-in. Your Settl password will still work too.'}</p>
             {!user.googleLinked && (user.isEmailVerified
               ? showGoogleLink
                 ? <GoogleLoginButton linking onLoginSuccess={data => { login(data); setShowGoogleLink(false) }} />

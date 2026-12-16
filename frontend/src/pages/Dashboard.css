@@ -84,7 +84,7 @@
   font-size: .875rem;
 }
 .dashboard-notice > p, .dashboard-notice > div { flex: 1 1 12rem; overflow-wrap: anywhere; }
-.dashboard-notice-verification { background: var(--dashboard-warning); color: var(--dashboard-warning-ink); }
+.dashboard-notice-reminder { background: var(--dashboard-warning); color: var(--dashboard-warning-ink); }
 
 .dashboard-grid { display: grid; gap: 1rem; }
 .dashboard-summary {

@@ -210,10 +210,14 @@
 }
 
 @media (min-width: 68rem) {
-  .profile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .profile-details { grid-area: 1 / 1; }
-  .profile-session { grid-area: 2 / 1; align-self: start; }
-  .profile-security { grid-area: 1 / 2 / span 2; align-self: start; }
+  .profile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .profile-details { grid-column: 1; grid-row: 1; }
+  .profile-google { grid-column: 1; grid-row: 2; }
+  .profile-verification { grid-column: 1; grid-row: 3; }
+  .profile-session { grid-column: 1; grid-row: 3; align-self: start; }
+  .profile-grid-unverified .profile-session { grid-row: 4; }
+  .profile-security { grid-column: 2; grid-row: 1 / span 3; align-self: start; }
+  .profile-grid-unverified .profile-security { grid-row: 1 / span 4; }
 }
 
 @media (prefers-reduced-motion: reduce) {
