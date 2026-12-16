@@ -7,6 +7,7 @@ import FinnSettings from '../components/FinnSettings'
 import FinnHistory from '../components/FinnHistory'
 import FinnConversationDialog from '../components/FinnConversationDialog'
 import { detailFields, goalProgressFields, planningFields } from '../utils/finnProfile'
+import { getInitialFinnConversationId } from '../utils/finnActiveChat'
 import { useAuth } from '../context/AuthContext'
 import './Finn.css'
 
@@ -24,6 +25,15 @@ const officialLinks = new Set([
   'https://investor.sebi.gov.in/moneymatters.html',
 ])
 const blank = () => ({ id: '', title: '', turns: [] })
+
+function readActiveChat(key) {
+  try { return window.sessionStorage.getItem(key) } catch { return null }
+}
+
+function rememberActiveChat(key, id) {
+  try { window.sessionStorage.setItem(key, id) } catch { /* Storage can be disabled. */ }
+}
+
 const markdown = { img: () => null, a: ({ href, children }) => officialLinks.has(href)
   ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span> }
 const format = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 })
@@ -71,6 +81,7 @@ function Proposal({ suggestion, profile, onDismiss, onSave }) {
 
 export default function Finn({ visible, expanded }) {
   const { user } = useAuth()
+  const activeChatKey = 'settl_finn_active_chat:' + user._id
   const [state, setState] = useState(null)
   const [current, setCurrent] = useState(blank)
   const [draft, setDraft] = useState('')
@@ -91,27 +102,71 @@ export default function Finn({ visible, expanded }) {
 
   useEffect(() => {
     const load = new AbortController()
-    queueMicrotask(() => {
+    const options = { signal: load.signal }
+    async function openFinn() {
       if (load.signal.aborted) return
-      axios.get('/finn', { signal: load.signal })
-        .then(({ data }) => setState(data))
-        .catch(() => { if (!load.signal.aborted) setLoadError('Could not open Finn. Refresh the page to try again.') })
-    })
+      try {
+        const { data } = await axios.get('/finn', options)
+        // An empty selection means the user explicitly started a new chat.
+        let id = getInitialFinnConversationId(data.conversations, readActiveChat(activeChatKey))
+        if (data.conversations.some(item => item.id === id)) {
+          try {
+            const { data: conversation } = await axios.get('/finn/conversations/' + id, options)
+            if (!load.signal.aborted) {
+              setCurrent(conversation)
+              rememberActiveChat(activeChatKey, id)
+            }
+          } catch (error) {
+            if (load.signal.aborted) return
+            if (error.response?.status === 404) {
+              data.conversations = data.conversations.filter(item => item.id !== id)
+              id = getInitialFinnConversationId(data.conversations, readActiveChat(activeChatKey))
+              if (id) {
+                try {
+                  const { data: conversation } = await axios.get('/finn/conversations/' + id, options)
+                  if (!load.signal.aborted) {
+                    setCurrent(conversation)
+                    rememberActiveChat(activeChatKey, id)
+                  }
+                } catch (fallbackError) {
+                  if (load.signal.aborted) return
+                  if (fallbackError.response?.status === 404) {
+                    data.conversations = data.conversations.filter(item => item.id !== id)
+                    rememberActiveChat(activeChatKey, '')
+                  } else {
+                    setReplyError('Could not reopen the last conversation. Select it in Conversation History to try again.')
+                  }
+                }
+              } else {
+                rememberActiveChat(activeChatKey, '')
+              }
+            } else {
+              setReplyError('Could not reopen the last conversation. Select it in Conversation History to try again.')
+            }
+          }
+        }
+        if (!load.signal.aborted) setState(data)
+      } catch {
+        if (!load.signal.aborted) setLoadError('Could not open Finn. Refresh the page to try again.')
+      }
+    }
+    queueMicrotask(openFinn)
     return () => { load.abort(); controller.current?.abort(); controller.current = null }
-  }, [])
+  }, [activeChatKey])
 
   const count = current.turns.length
   useEffect(() => {
     if (visible && follow.current && chat.current) chat.current.scrollTop = chat.current.scrollHeight
   }, [visible, progress, count])
 
-  function resetChat() {
+  function resetChat(conversation = blank()) {
     setDraft('')
     setAttempt(null)
     setReplyError('')
     setProposal(null)
     setUseSettl(false)
-    setCurrent(blank())
+    setCurrent(conversation)
+    rememberActiveChat(activeChatKey, conversation.id)
   }
 
   async function openChat(id) {
@@ -120,9 +175,9 @@ export default function Finn({ visible, expanded }) {
     setReplyError('')
     try {
       const { data } = await axios.get('/finn/conversations/' + id)
-      resetChat()
+      resetChat(data)
+      rememberActiveChat(activeChatKey, data.id)
       follow.current = true
-      setCurrent(data)
     } catch (error) {
       setReplyError(error.response?.data?.message || 'Could not open this conversation.')
     } finally { setChecking(false) }
@@ -148,6 +203,7 @@ export default function Finn({ visible, expanded }) {
         const { data } = await axios.post('/finn/conversations', {}, { signal: active.signal })
         id = data.id
         setCurrent({ ...data, turns: [] })
+        rememberActiveChat(activeChatKey, id)
         setState(previous => ({ ...previous, conversations: [data, ...previous.conversations] }))
       }
       await streamFinn(id, request, active.signal, (type, data) => {
